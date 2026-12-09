@@ -4,9 +4,9 @@ Prototipo di data plane e control plane leggero per una **UPF 5G** (User Plane F
 
 Un singolo programma **XDP** agganciato simultaneamente alle interfacce **RAN** (N3) e **Data Network** (N6) intercetta il traffico in modalità **Full-Duplex**, esegue il dispatch tra flussi Uplink e Downlink in base all'interfaccia di ingresso (`ingress_ifindex`), analizza gli header GTP-U (inclusi gli Extension Headers per ricavare il **QFI**) e applica le logiche di routing e QoS basate sulle tabelle **PDR** (Packet Detection Rule), **FAR** (Forwarding Action Rule) e **QER** (QoS Enforcement Rule) caricate in mappe eBPF.
 
-Lo userspace espone un **Control Plane asincrono su UDP/JSON** (porta standard PFCP `8805`) che opera secondo il principio dell'interfaccia 3GPP N4 (**TS 29.244 §8.2.27**): valida le policy 5QI/QFI, risolve la mappatura **5QI** $\rightarrow$ **DSCP** (allineata a **3GPP TS 23.501**, **IETF RFC 4594/2597/3246/2698** e **GSMA PRD IR.34**) e aggiorna le mappe eBPF a runtime senza interrompere il data plane.
+Lo userspace espone un **Control Plane asincrono su UDP/JSON** (porta standard PFCP `8805`) che opera secondo il principio dell'interfaccia 3GPP N4 (**TS 29.244 §8.2.27**): valida le policy 5QI/QFI, risolve la mappatura **5QI** $\rightarrow$ **DSCP** (allineata a **3GPP TS 23.501**, **IETF RFC 2474/2475/3260/2597/2698/3246/4594/8100** e **GSMA PRD IR.34**) e aggiorna le mappe eBPF a runtime senza interrompere il data plane.
 
-> 🚀 **Stato:** Prototipo **Full-Duplex multi-classe** validato funzionalmente (0 FAIL su tutte le suite UL, DL e Control Plane live) su singola istanza UPF in topologia a namespace (`veth`). L'architettura ibrida **XDP + Linux TC** integra policing **trTCM (Dual GCRA)** lock-free, gestione dedicata dei flussi **Non-GBR / Non-QoS**, marcatura attiva **DSCP con anti-spoofing e preservazione ECN**, e doppio shaper **HTB + `fq_codel`** a **4 classi di servizio** (7 code foglia) con isolamento del traffico Best-Effort. La QoS è stata verificata su singolo core per direzione; il comportamento multi-CPU è documentato tra i [limiti noti](#️-limiti-noti).
+> 🚀 **Stato:** Prototipo **Full-Duplex multi-classe** validato funzionalmente su singola istanza UPF in topologia a namespace (`veth`). L'architettura ibrida **XDP + Linux TC** integra policing **trTCM (Dual GCRA)** lock-free (con supporto al policing MBR opzionale per SDF anche su flussi Non-GBR), marcatura attiva **DSCP con anti-spoofing e preservazione ECN**, e doppio shaper **HTB** a **4 macro-classi** (**8 code foglia**, `prio 0..7`) con discipline foglia differenziate (`pfifo` corta per `EF` e `CS5`, `fq_codel` per `AF4x`, `AF3x`, `AF11` e Best-Effort). La QoS è stata verificata su singolo core per direzione; il comportamento multi-CPU è documentato tra i [limiti noti](#️-limiti-noti).
 
 ## ✨ Funzionalità Attuali
 
@@ -24,40 +24,52 @@ Lo userspace espone un **Control Plane asincrono su UDP/JSON** (porta standard P
 
 * **Gestione Extension Headers:** Decodifica iterativa in ingresso (Uplink), anche con catene di più extension header, ed emissione in uscita (Downlink) del container `0x85` (*PDU Session Container*) con il **QFI** a 6 bit (`qfi & 0x3F`) letto dalla QER.
 
-* **Rate Limiting in XDP (trTCM / Dual GCRA per-CPU) & Gestione Non-GBR:** Per i flussi GBR, XDP calcola il costo temporale `ip_tot_length * ns_per_byte` (in aritmetica a virgola fissa Q30) e aggiorna due TAT (*Theoretical Arrival Time*) per il CIR (GBR) e il PIR (MBR):
+* **Rate Limiting in XDP (trTCM / Dual GCRA per-CPU) & Gestione Non-GBR:** XDP calcola il costo temporale `ip_tot_length * ns_per_byte` (in aritmetica a virgola fissa Q30) e aggiorna i TAT (*Theoretical Arrival Time*) per il CIR (GBR) e il PIR (MBR):
 
-  * **Rosso (**$> \text{MBR}$**):** Il nuovo TAT di picco eccede la burst tolerance. XDP esegue `XDP_DROP` senza aggiornare alcun TAT.
+  * **Rosso** ($> \text{MBR}$): Il nuovo TAT di picco eccede la burst tolerance. XDP esegue `XDP_DROP` senza aggiornare alcun TAT.
 
-  * **Giallo (**$\text{GBR} < \text{rate} \le \text{MBR}$**):** Eccede il CIR ma non il PIR. Aggiorna solo il TAT di picco e applica `qer.dscp_yellow` (Drop Precedence 3 secondo **RFC 2597**, es. `AF43` o `AF33`). Per i profili `EF` (**RFC 3246**) vige policing stretto con $\text{GBR} = \text{MBR}$ (nessun declassamento giallo).
+  * **Policing MBR su Non-GBR** ($\text{GBR} = 0$, $\text{MBR} > 0$): Se il pacchetto rispetta il PIR e `cir.ns_per_byte == 0`, XDP salta il test CIR/Giallo, aggiorna solo `tat_pir` e applica `qer.dscp_green` (emulando il cap MBR per SDF opzionale di TS 23.501, es. su `5QI = 5`).
 
-  * **Verde (**$\le \text{GBR}$**):** Rispetta la banda garantita. Aggiorna entrambi i TAT e applica `qer.dscp_green`.
+  * **Giallo** ($\text{GBR} < \text{rate} \le \text{MBR}$): Eccede il CIR ma non il PIR. Aggiorna solo il TAT di picco e applica `qer.dscp_yellow` (Drop Precedence 3 secondo **RFC 2597**, es. `AF43` o `AF33`). Per i profili `EF` (**RFC 3246**) vige policing stretto con $\text{GBR} = \text{MBR}$ (nessun declassamento giallo).
 
-  * **Non-GBR / Non-QoS (`qer_id == 0` oppure `pir == 0`):** Bypassa il Dual GCRA, incrementa `CNT_NON_QOS` e applica il codepoint previsto (`qer.dscp_green` per i 5QI Non-GBR come `CS5` o `AF11`, `DSCP_BE = 0` per `5QI = 9` o sessioni `qos: null`).
+  * **Verde** ($\le \text{GBR}$): Rispetta la banda garantita. Aggiorna entrambi i TAT e applica `qer.dscp_green`.
 
-* **Marcatura Attiva DSCP, Anti-Spoofing e Preservazione ECN:** XDP riscrive attivamente i 6 bit DSCP per **tutti** i pacchetti inoltrati (Verdi, Gialli e Non-QoS), impedendo ai terminali di falsificare la priorità del traffico (anti-spoofing). In Uplink (`mark_dscp_checksum_ipv4hdr`) vengono preservati i 2 bit **ECN** originali dell'IP interno e il ricalcolo del checksum viene saltato se il DSCP coincide già; in Downlink (`encap_dl`) il DSCP viene scritto sull'header IPv4 esterno ignorando il TOS del pacchetto interno.
+  * **Non-GBR / Non-QoS senza cap** (`qer_id == 0` oppure `pir == 0`): Bypassa il Dual GCRA, incrementa `CNT_NON_QOS` e applica il codepoint previsto (`qer.dscp_green` per i 5QI Non-GBR come `CS5` o `AF11`, `DSCP_BE = 0` per `5QI = 9` o sessioni `qos: null`).
 
-* **Traffic Control (TC) Shaping Multi-Classe Bidirezionale (HTB & `fq_codel`):** Il loader configura automaticamente su entrambe le interfacce di egress (`iface_dn` per l'Uplink, `iface_ran` per il Downlink) un albero HTB a **4 classi GSMA IR.34** (7 code foglia `fq_codel`) con filtri `u32` a maschera **`0xfc`** (match sui soli 6 bit DSCP, ECN-safe) e isolamento rigido tra traffico QoS (`1:1`) e traffico Non-GBR/Best-Effort (`1:40`).
+* **Marcatura Attiva DSCP, Anti-Spoofing e Preservazione ECN:** XDP riscrive attivamente i 6 bit DSCP per **tutti** i pacchetti inoltrati (Verdi, Gialli e Non-QoS), impedendo ai terminali di falsificare la priorità del traffico (anti-spoofing, **RFC 2474 §7.1**). In Uplink (`mark_dscp_checksum_ipv4hdr`) vengono preservati i 2 bit **ECN** originali dell'IP interno (**RFC 3168**) e il ricalcolo del checksum viene saltato se il DSCP coincide già; in Downlink (`encap_dl`) il DSCP viene scritto sull'header IPv4 esterno ignorando il TOS del pacchetto interno (*Pipe Model*, **RFC 2983**).
 
-* **Allineamento delle Unità HTB (`--strip-bytes-ul` / `--strip-bytes-dl`):** Il policer XDP misura l'IP interno, mentre l'HTB conta di default l'intero frame. Le opzioni `--strip-bytes-ul` (default **14 B**: Ethernet su N6) e `--strip-bytes-dl` (default **58 B**: Ethernet + 44 B di outer IP/UDP/GTP-U/Ext su N3) installano una size table `stab overhead -N` sulle qdisc root, allineando al singolo byte le misure tra XDP e TC. Impostando `0` si ottiene l'HTB standard.
+* **Traffic Control (TC) Shaping Multi-Classe Bidirezionale (Variante A — 8 Foglie `prio 0..7`):** Il loader configura automaticamente su entrambe le interfacce di egress (`iface_dn` per l'Uplink, `iface_ran` per il Downlink) un albero HTB simmetrico a **4 macro-classi** (*Treatment Aggregates* secondo **GSMA PRD IR.34** e **RFC 8100**) suddiviso in **8 code foglia** (`prio 0..7`) con filtri `u32` a maschera **`0xfc`** (ECN-safe):
+
+  * **Isolamento `EF` vs `CS5` sotto `1:10`:** La macro-classe `1:10` (`rate = ceil = ef-rate + sig-rate`) separa fisicamente `1:11` (`EF`, `prio 0`, `rate = ceil = ef-rate`, `pfifo limit 32`) da `1:12` (`CS5`, `prio 1`, `rate = ceil = sig-rate`, `pfifo limit 64`), impedendo a eventuali picchi di segnalazione di erodere la banda o la latenza di `EF` (**RFC 3246 §2.1**, **RFC 4594 §4.1–4.2**).
+
+  * **Isolamento QoS vs Non-QoS:** Il ramo QoS (`1:1`) e il ramo Non-GBR/Best-Effort (`1:40`) restano disaccoppiati alla radice `1:`.
+
+* **Allineamento delle Unità HTB (`--strip-bytes-ul` / `--strip-bytes-dl`):** Il policer XDP misura l'IP interno, mentre l'HTB conta di default l'intero frame. Le opzioni `--strip-bytes-ul` (default **14 B**: Ethernet su N6) e `--strip-bytes-dl` (default **58 B**: Ethernet + 44 B di outer IP/UDP/GTP-U/Ext su N3) installano una size table `stab overhead -N` sulle qdisc root, allineando al singolo byte le misure tra XDP e TC (in linea con **RFC 3246 §2.2**). Impostando `0` si ottiene l'HTB standard.
 
 * **Telemetria Separata e Report Tabellare:** Eventi GTP-U (`GtpPair`) tramite `RingBuf`; ogni 5 secondi e alla chiusura (`Ctrl+C`), lo userspace stampa una tabella affiancata (`Uplink | Downlink | Totale`) per i contatori XDP (incluso `pkts Non-QoS`) e per ogni QFI attivo, seguita ogni 30 secondi e in chiusura dalle statistiche `tc -s class` di entrambe le interfacce di uscita.
 
-## 🎯 Mappatura 5QI $\rightarrow$ DSCP $\rightarrow$ Classi TC
+## 🎯 Mappatura 5QI $\rightarrow$ DSCP $\rightarrow$ Classi TC (Variante A)
 
-La tabella seguente combina **3GPP TS 23.501** (profili 5QI), **IETF RFC 4594 / 3246 / 2597 / 2698** (classi DiffServ, EF, Drop Precedence AF e trTCM) e **GSMA PRD IR.34** (aggregazione in 4 classi di trasporto):
+La tabella seguente combina **3GPP TS 23.501** (profili 5QI), **IETF RFC 4594 / 3246 / 2597 / 2698 / 8100** (classi DiffServ, EF, Drop Precedence AF, trTCM e Treatment Aggregates) e **GSMA PRD IR.34** (aggregazione in 4 macro-classi di trasporto):
 
-| 5QI (TS 23.501) | Servizio tipico e Risorsa | Classe DiffServ | DSCP Verde (TOS) | DSCP Giallo (TOS) | Foglia HTB (`prio`) | Comportamento in XDP | 
+| 5QI (TS 23.501) | Servizio tipico e Risorsa | Classe DiffServ | DSCP Verde (TOS) | DSCP Giallo (TOS) | Foglia HTB (`prio`) & Qdisc | Comportamento in XDP | 
 | ----- | ----- | ----- | ----- | ----- | ----- | ----- | 
-| `82–85`, `1`, `3`, `65` | URLLC, VoNR, Real-Time Gaming, MC Voice (*GBR / DC-GBR*) | Expedited Forwarding (`EF`) | `EF` / `46` (`0xB8`) | — *(strict)* | `1:10` (`prio 0`) | $\text{GBR} = \text{MBR}$ obbligatorio: conforme $\rightarrow$ `EF`, eccedente $\rightarrow$ `XDP_DROP` | 
-| `5`, `69` | IMS / Mission-Critical Signalling (*Non-GBR*) | Signalling (`CS5`) | `CS5` / `40` (`0xA0`) | — *(Non-GBR)* | `1:10` (`prio 0`) | Bypass trTCM (`pir == 0`), marcatura statica `CS5` | 
-| `2`, `67` | Conversational / MC Video (*GBR*) | Multimedia Conf. (`AF4x`) | `AF41` / `34` (`0x88`) | `AF43` / `38` (`0x98`) | `1:21` (`prio 1`) / `1:22` (`prio 2`) | trTCM 3 colori: Verde `AF41`, Giallo `AF43`, Rosso `XDP_DROP` | 
-| `4`, `66` | Buffered Video / MC Data (*GBR*) | Multimedia Stream. (`AF3x`) | `AF31` / `26` (`0x68`) | `AF33` / `30` (`0x78`) | `1:31` (`prio 3`) / `1:32` (`prio 4`) | trTCM 3 colori: Verde `AF31`, Giallo `AF33`, Rosso `XDP_DROP` | 
-| `6`, `7`, `8` | Video TCP / Interactive (*Non-GBR*) | Interactive (`AF11`) | `AF11` / `10` (`0x28`) | — *(Non-GBR)* | `1:41` (`prio 5`) | Bypass trTCM (`pir == 0`), shaper isolato `1:40` | 
-| `9` *(o `qos: null`)* | Default Internet / Best-Effort (*Non-GBR*) | Default (`CS0`) | `CS0` / `0` (`0x00`) | — *(Non-GBR)* | `1:42` (`prio 6`, `default 42`) | Bypass trTCM, shaper isolato `1:40` (`fq_codel limit 200`) | 
+| `82–85`, `1`, `3`, `65` | URLLC, VoNR, Real-Time Gaming, MC Voice (*GBR / DC-GBR*) | Expedited Forwarding (`EF`) | `EF` / `46` (`0xB8`) | — *(strict)* | `1:11` (`prio 0`) `pfifo limit 32` | $\text{GBR} = \text{MBR}$ obbligatorio: conforme $\rightarrow$ `EF`, eccedente $\rightarrow$ `XDP_DROP` | 
+| `5`, `69` | IMS / Mission-Critical Signalling (*Non-GBR*) | Signalling (`CS5`) | `CS5` / `40` (`0xA0`) | — *(Non-GBR)* | `1:12` (`prio 1`) `pfifo limit 64` | Bypass trTCM (`pir == 0`) oppure cap MBR opzionale (`cir == 0, pir > 0`), marcatura `CS5` | 
+| `2`, `67` | Conversational / MC Video (*GBR*) | Multimedia Conf. (`AF4x`) | `AF41` / `34` (`0x88`) | `AF43` / `38` (`0x98`) | `1:21` (`prio 2`) / `1:22` (`prio 3`) `fq_codel` | trTCM 3 colori: Verde `AF41`, Giallo `AF43`, Rosso `XDP_DROP` | 
+| `4`, `66` | Buffered Video / MC Data (*GBR*) | Multimedia Stream. (`AF3x`) | `AF31` / `26` (`0x68`) | `AF33` / `30` (`0x78`) | `1:31` (`prio 4`) / `1:32` (`prio 5`) `fq_codel` | trTCM 3 colori: Verde `AF31`, Giallo `AF33`, Rosso `XDP_DROP` | 
+| `6`, `7`, `8` | Video TCP / Interactive (*Non-GBR*) | High-Throughput Data (`AF11`) | `AF11` / `10` (`0x28`) | — *(Non-GBR)* | `1:41` (`prio 6`) `fq_codel` | Bypass trTCM (`pir == 0`) o cap MBR opzionale, shaper isolato `1:40` | 
+| `9` *(o `qos: null`)* | Default Internet / Best-Effort (*Non-GBR*) | Standard (`CS0`) | `CS0` / `0` (`0x00`) | — *(Non-GBR)* | `1:42` (`prio 7`, `default 42`) `fq_codel limit 200` | Bypass trTCM, shaper isolato `1:40` | 
 
-### FQ-CoDel come Leaf Qdisc
+### Scelta delle Leaf Qdisc (`pfifo` vs `fq_codel`)
 
-Tutte e 7 le classi foglia HTB impiegano **`fq_codel`** (*Fair Queueing Controlled Delay*) per contenere il bufferbloat tramite Active Queue Management (AQM) e garantire equità tra i micro-flussi IP incapsulati nello stesso tunnel GTP-U. Sulla foglia Best-Effort `1:42` è impostato `limit 200` per evitare code eccessive sotto saturazione prolungata e garantire tempi di svuotamento rapidi.
+Le discipline foglia dell'albero HTB sono differenziate in base alla natura del traffico (**RFC 3246**, **RFC 4594**, **RFC 8290**):
+
+* **`pfifo limit 32` su `1:11` (`EF`):** Il traffico `EF` è inelastico e già policed a monte in XDP (`GBR == MBR`). Una coda FIFO pura e corta garantisce un termine di errore $E_p$ deterministico (evitando il riordinamento DRR tra micro-flussi di `fq_codel`), evita l'AQM sconsigliato da RFC 4594 §4.1 e assorbe senza scarti il burst legittimo (`15.000 B`, pari a 15–30 pacchetti).
+
+* **`pfifo limit 64` su `1:12` (`CS5`):** Coerentemente con RFC 4594 §4.2, la segnalazione IMS/MC dispone di banda dedicata (`--sig-rate`) senza AQM; il limite a 64 pacchetti assorbe i micro-picchi impulsivi di segnalazione confinando eventuali flood esclusivamente in `1:12`.
+
+* **`fq_codel` su `1:21`, `1:22`, `1:31`, `1:32`, `1:41`, `1:42`:** Per i flussi adattivi (`AF4x`, `AF3x`) ed elastici TCP/Best-Effort (`AF11`, `CS0`), `fq_codel` fornisce Active Queue Management (AQM) contro il *bufferbloat* ed equità tra micro-flussi. Sulla foglia Best-Effort `1:42` è impostato `limit 200` per contenere la coda massima sotto saturazione prolungata.
 
 ## 🏗️ Architettura del Flusso
 
@@ -89,7 +101,8 @@ Tutte e 7 le classi foglia HTB impiegano **`fq_codel`** (*Fair Queueing Controll
                        │                          │
         [ Policing UL (Dual GCRA) ]      [ Policing DL (Dual GCRA) ]
          GBR -> Green/Yellow/Red          GBR -> Green/Yellow/Red
-         Non-GBR / No-QER -> Bypass       Non-GBR / No-QER -> Bypass
+         Non-GBR (cir=0, pir>0) -> MBR    Non-GBR (cir=0, pir>0) -> MBR
+         Non-GBR (pir=0) / No-QER -> Byp  Non-GBR (pir=0) / No-QER -> Byp
                        │                          │
       [ Marcatura DSCP su IP int ]       [ Incapsulazione 44 B + QFI 0x85 ]
        (anti-spoofing, ECN intatto)      (DSCP su IP ext + Checksum IPv4)
@@ -108,13 +121,15 @@ Tutte e 7 le classi foglia HTB impiegano **`fq_codel`** (*Fair Queueing Controll
          ┌─────────────┴───────────────────────────────────┐
          ▼                                                 ▼
    [ Root QoS 1:1 (link_rate) ]                [ Root Non-QoS 1:40 (non_qos_rate) ]
-    ├── 1:10 (prio 0, ef_rate)    EF 0xB8 / CS5 0xA0     ├── 1:41 (prio 5)  AF11 0x28
-    ├── 1:20 (mbr)                                       └── 1:42 (prio 6)  CS0  0x00
-    │    ├── 1:21 (prio 1, gbr)   AF41 0x88                  (fq_codel limit 200)
-    │    └── 1:22 (prio 2, 1%)    AF43 0x98
+    ├── 1:10 (ef_rate + sig_rate)                        ├── 1:41 (prio 6)  AF11 0x28
+    │    ├── 1:11 (prio 0, ef_rate)  EF  0xB8 [pfifo 32] └── 1:42 (prio 7)  CS0  0x00
+    │    └── 1:12 (prio 1, sig_rate) CS5 0xA0 [pfifo 64]     (fq_codel limit 200)
+    ├── 1:20 (mbr)
+    │    ├── 1:21 (prio 2, gbr)      AF41 0x88 [fq_codel]
+    │    └── 1:22 (prio 3, 1%)       AF43 0x98 [fq_codel]
     └── 1:30 (mbr)
-         ├── 1:31 (prio 3, gbr)   AF31 0x68
-         └── 1:32 (prio 4, 1%)    AF33 0x78
+         ├── 1:31 (prio 4, gbr)      AF31 0x68 [fq_codel]
+         └── 1:32 (prio 5, 1%)       AF33 0x78 [fq_codel]
          │                                                 │
          ▼                                                 ▼
      DN (ns-dn) / gNB (ns-gnb)                 DN (ns-dn) / gNB (ns-gnb)
@@ -163,15 +178,18 @@ Prima di qualsiasi scrittura sulle mappe eBPF, `apply_command` applica le seguen
 
 * **Coerenza GBR elastico (`2, 4, 66, 67`):** $\text{GBR} > 0$ se $\text{MBR} > 0$, e sempre $\text{GBR} \le \text{MBR}$.
 
-* **Coerenza Non-GBR (`5, 6, 7, 8, 9, 69`):** $\text{GBR} = 0$ obbligatorio.
+* **Coerenza Non-GBR (`5, 6, 7, 8, 9, 69`):** $\text{GBR} = 0$ obbligatorio; $\text{MBR} \ge 0$ (con $\text{MBR} > 0$ attiva il policing MBR per SDF in XDP).
 
 * **Burst e identificativi:** `qer_id != 0` e `burst_bytes >= 1500` quando $\text{MBR} > 0$.
 
 **Esempi di invio a caldo tramite `nc`:**
 
 ```
-# Sessione Uplink URLLC (5QI=82 -> EF 0xB8 -> classe 1:10, strict policing 10/10 Mbps)
+# Sessione Uplink URLLC (5QI=82 -> EF 0xB8 -> classe 1:11, strict policing 10/10 Mbps)
 echo '{"cmd":"add_uplink","teid":5582,"far_id":21,"far_action":"forward","qos":{"five_qi":82,"qer_id":21,"qfi":10,"gbr_mbps":10,"mbr_mbps":10,"burst_bytes":15000}}' | nc -u -w1 127.0.0.1 8805
+
+# Sessione Uplink Segnalazione IMS con cap MBR opzionale in XDP (5QI=5 -> CS5 0xA0 -> classe 1:12)
+echo '{"cmd":"add_uplink","teid":5505,"far_id":22,"far_action":"forward","qos":{"five_qi":5,"qer_id":22,"qfi":11,"gbr_mbps":0,"mbr_mbps":2,"burst_bytes":15000}}' | nc -u -w1 127.0.0.1 8805
 
 # Sessione Uplink Video GBR (5QI=4 -> AF31/AF33 -> classi 1:31/1:32, GBR 10 / MBR 20 Mbps)
 echo '{"cmd":"add_uplink","teid":5504,"far_id":23,"far_action":"forward","qos":{"five_qi":4,"qer_id":23,"qfi":12,"gbr_mbps":10,"mbr_mbps":20,"burst_bytes":15000}}' | nc -u -w1 127.0.0.1 8805
@@ -217,19 +235,19 @@ sudo scripts/setup_netns.sh up
 
 ### 3. Avvio della UPF Full-Duplex
 
-Una **singola istanza** gestisce contemporaneamente Uplink (`veth-n3` $\rightarrow$ `veth-n6`), Downlink (`veth-n6` $\rightarrow$ `veth-n3`), entrambi gli shaper TC a 4 classi e il Control Plane UDP (`127.0.0.1:8805`):
+Una **singola istanza** gestisce contemporaneamente Uplink (`veth-n3` $\rightarrow$ `veth-n6`), Downlink (`veth-n6` $\rightarrow$ `veth-n3`), entrambi gli shaper TC a 4 macro-classi / 8 foglie e il Control Plane UDP (`127.0.0.1:8805`):
 
 ```
 sudo ./target/release/upf_simply \
   --iface-ran veth-n3 --iface-dn veth-n6 \
   --mbr-ul 20 --gbr-ul 10 \
   --mbr-dl 20 --gbr-dl 10 \
-  --non-qos-rate 10 --ef-rate 20 --link-rate 100 \
+  --non-qos-rate 10 --ef-rate 20 --sig-rate 5 --link-rate 100 \
   --strip-bytes-ul 14 --strip-bytes-dl 58 \
   --cp-addr 127.0.0.1:8805
 ```
 
-*(Vincoli HTB: sotto `1:1` assicurarsi che* $\text{ef-rate} + 2 \cdot \text{MBR} \le \text{link-rate}$ *e* $\text{GBR} + 0.01 \cdot \text{MBR} \le \text{MBR}$*; oltre* $\sim 100\text{ Mbps}$ *HTB segnala un quantum troppo grande).*
+*(Vincoli HTB: sotto `1:1` assicurarsi che* $\text{ef-rate} + \text{sig-rate} + 2 \cdot \text{MBR} \le \text{link-rate}$ *e* $\text{GBR} + 0.01 \cdot \text{MBR} \le \text{MBR}$*; oltre* $\sim 100\text{ Mbps}$ *HTB segnala un quantum troppo grande).*
 
 ### 4. Test Automatici (Data Plane UL/DL e Control Plane Live)
 
@@ -252,20 +270,23 @@ sudo taskset -c 3 ip netns exec ns-dn python3 scripts/upf_dl_selftest.py \
   --green-class 1:21 --yellow-class 1:22 --non-qos-class 1:42 \
   --burst-bytes 15000 --htb-overhead 0
 ```
-**Nota per test Full-Duplex / esecuzione parallela UL + DL (UDP Sink in `ns-dn`):**
-Quando si eseguono i test Uplink e Downlink contemporaneamente, i pacchetti UDP decapsulati che raggiungono `ns-dn` sulla porta `5000` senza alcun processo in ascolto inducono il kernel a generare risposte `ICMP Port Unreachable` verso `10.60.0.1`. Poiché tale indirizzo corrisponde alla PDR Downlink attiva su `veth-n6`, questi pacchetti ICMP rientrano nella UPF, consumano token dal bucket Downlink e sporcano i contatori delle classi TC (`1:21`) durante le verifiche di isolamento.
 
-Per evitarlo, avviare un semplice sink UDP in background dentro `ns-dn` prima di lanciare le suite in parallelo:
+> **Nota per test Full-Duplex / esecuzione parallela UL + DL (UDP Sink in `ns-dn`):**
+> Quando si eseguono i test Uplink e Downlink contemporaneamente, i pacchetti UDP decapsulati che raggiungono `ns-dn` sulla porta `5000` senza alcun processo in ascolto inducono il kernel a generare risposte `ICMP Port Unreachable` verso `10.60.0.1`. Poiché tale indirizzo corrisponde alla PDR Downlink attiva su `veth-n6`, questi pacchetti ICMP rientrano nella UPF, consumano token dal bucket Downlink e sporcano i contatori delle classi TC (`1:21`) durante le verifiche di isolamento.
+>
+> Per evitarlo, avviare un semplice sink UDP in background dentro `ns-dn` prima di lanciare le suite in parallelo:
+>
+> ```
+> sudo ip netns exec ns-dn python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',5000)); [s.recvfrom(2048) for _ in iter(int,1)]" &
+> ```
+>
+> Al termine dei test è possibile terminarlo con `sudo pkill -f "recvfrom(2048)"`.
+
+**Control Plane Dinamico Live, Multi-Classe 5QI & Isolamento EF/CS5** (sull'host):
 
 ```
-sudo ip netns exec ns-dn python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',5000)); [s.recvfrom(2048) for _ in iter(int,1)]" &
-```
-Al termine dei test è possibile terminarlo con `sudo pkill -f "recvfrom(2048)"`.
-
-**Control Plane Dinamico Live & Multi-Classe 5QI** (sull'host):
-
-```
-sudo python3 scripts/test_cp_live.py --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 --ef-rate 20
+sudo python3 scripts/test_cp_live.py \
+  --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 --ef-rate 20 --sig-rate 5
 ```
 
 | Suite / Fase | Verifica | 
@@ -276,40 +297,24 @@ sudo python3 scripts/test_cp_live.py --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 -
 | **UL/DL Fase 4–5 (Burst & Ricarica)** | Dopo quiete passano circa $\text{burst} + \text{MBR} \times t_{\text{invio}}$ byte; dopo pausa il bucket si ricarica | 
 | **UL/DL Fase 6 (Non-QoS & Anti-Spoofing)** | Sessioni `qos=null` e Non-GBR `0/0`: pacchetti pre-marcati `0x88`/`0x98`/`0xB8` vengono ripuliti a `0x00` (checksum valido) e livellati dallo shaper `1:42` a `--non-qos-rate` | 
 | **UL/DL Fase 7 (Isolamento Parallelo)** | Flusso QoS (`5QI=2`, `1:21`/`1:22`) e flusso Non-QoS saturato (`1:42`) in esecuzione simultanea senza degrado reciproco | 
-| **Control Plane Live (Test 1–8)** | Validazione policy (`JSON`, `QFI > 63`, `5QI` invalido, `EF` strict, `Non-GBR` `gbr=0`, `GBR` `gbr>0`, `burst >= 1500`); ciclo di vita UL/DL; throttling live (`20 -> 2 Mbps`) e declassamento `0/0`; verifica multi-classe live per `5QI=82` (`EF` `0xB8` $\rightarrow$ `1:10`), `5QI=5` (`CS5` `0xA0` $\rightarrow$ `1:10`), `5QI=4` (`AF31`/`AF33` $\rightarrow$ `1:31`/`1:32`) e `5QI=6` (`AF11` `0x28` $\rightarrow$ `1:41`) | 
+| **Control Plane Live (Test 1–8)** | Validazione policy (`JSON`, `QFI > 63`, `5QI` invalido, `EF` strict, `Non-GBR` `gbr=0`, `GBR` `gbr>0`, `burst >= 1500`); ciclo di vita UL/DL; throttling live (`20 -> 2 Mbps`) e declassamento `0/0`; verifica multi-classe live per `5QI=82` (`EF` `0xB8` $\rightarrow$ `1:11`, `0` drop su `pfifo 11:`), `5QI=5` (`CS5` `0xA0` $\rightarrow$ `1:12`, `0` su `1:11`), `5QI=4` (`AF31`/`AF33` $\rightarrow$ `1:31`/`1:32`) e `5QI=6` (`AF11` `0x28` $\rightarrow$ `1:41`) | 
+| **Control Plane Live (Test 9)** | Isolamento parallelo `EF` (`5QI=82`, `10 Mbps` su `1:11`, `0` drop `pfifo 11:`) contro flood `CS5` (`5QI=5`, `15 Mbps` con anti-spoofing da `0xB8`, confinato a `5 Mbps` su `1:12` con drop solo su `pfifo 12:`) + verifica policing MBR per SDF in XDP su Non-GBR (`5QI=5`, `gbr=0, mbr=2` $\rightarrow$ `2.00 Mbps` esatti e `0` drop su `pfifo 12:`) | 
 
 **Verifica manuale dell'header incapsulato:**
 
 ```
 sudo ip netns exec ns-gnb tcpdump -i veth-gnb -n -vv -X udp port 2152
-
 ```
 
 ### Risultati di Validazione
 
-Eseguendo tutte e tre le suite (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `test_cp_live.py`) sulla stessa istanza Full-Duplex (`MBR = 20 Mbps`, `GBR = 10 Mbps`, `non-qos-rate = 10 Mbps`, `ef-rate = 20 Mbps`, `link-rate = 100 Mbps`, burst `15000 B`, `--strip-bytes-ul 14`, `--strip-bytes-dl 58`) si ottengono **0 FAIL su tutte le verifiche** con bilancio esatto al singolo pacchetto su **757.657 pacchetti** elaborati:
+Eseguendo la suite `test_cp_live.py` (Test 1–9) e i selftest UL/DL sulla stessa istanza Full-Duplex (`MBR = 20 Mbps`, `GBR = 10 Mbps`, `non-qos-rate = 10 Mbps`, `ef-rate = 20 Mbps`, `sig-rate = 5 Mbps`, `link-rate = 100 Mbps`, burst `15000 B`, `--strip-bytes-ul 14`, `--strip-bytes-dl 58`) si verificano:
 
-* **Bilancio XDP Uplink (`412.801` pacchetti esatti):**
+* **Isolamento `EF` vs `CS5` (Variante A, TEST 9):** Sotto flood `CS5` (`15 Mbps` pre-marcati `0xB8`), il flusso `EF` su `1:11` mantiene esattamente `10.00 Mbps` (`5000/5000` pkt `0xB8`, `dropped 0` su `pfifo 11:`), mentre il flood `CS5` viene riscritto a `0xA0` e livellato a `5.00 Mbps` su `1:12` (`4921` drop confinati esclusivamente in `pfifo 12:`).
 
-  * **Per esito:** `287.560` decapsulati/forward + `20` drop FAR + `125.161` drop QoS + `60` nessun PDR = **`412.801`** (`0` errori di lookup o parsing).
+* **Policing MBR su Non-GBR (`cir == 0, pir > 0`):** Con `update_qer` su `5QI = 5` (`gbr=0, mbr=2`), XDP policia il flusso esattamente a `2.00 Mbps` (`100%` `CS5 0xA0`, classe `1:12`, `0` drop su `pfifo 12:`).
 
-  * **Per QFI:** `325.895` (`QFI 5`) + `65.786` (`QFI 9`) + `7.875` (`QFI 10` / `5QI=82`) + `20` (`QFI 11` / `5QI=5`) + `13.125` (`QFI 12` / `5QI=4`) + `20` (`QFI 13` / `5QI=6`) + `80` (`nessuna QFI`) = **`412.801`**.
-
-  * **Flussi Non-QoS UL:** `52.620` pacchetti (`20` `CS5` in `1:10`, `20` `AF11` in `1:41`, `52.580` `CS0` verso `1:42`).
-
-* **Bilancio XDP Downlink (`344.826` con PDR + `30` senza PDR):**
-
-  * **Per esito:** `237.577` incapsulati/forward + `107.229` drop QoS + `20` errori MTU (`1457 B`) = **`344.826`**, identico alla somma `311.016` (`QFI 5`) + `33.790` (`QFI 7`) + `20` (`qos=null`).
-
-  * **Flussi Non-QoS DL:** `33.810` pacchetti (`33.790` `QFI 7` + `20` `qos=null`).
-
-* **Allineamento XDP** $\leftrightarrow$ **Linux TC HTB (tutte le 7 foglie verificate):**
-
-  * **Albero QoS UL (`1:1`):** `234.960` pkt (`1:10`: `4.409` EF+CS5; `1:21`: `118.824` AF41; `1:22`: `102.963` AF43; `1:31`: `4.389` AF31; `1:32`: `4.375` AF33) — corrispondenza esatta al singolo pacchetto con `dropped 0` e precisione di `1000,00 B/pkt` grazie a `stab overhead`.
-
-  * **Albero QoS DL (`1:1`):** `203.767` pkt (`1:21`: `108.984` AF41; `1:22`: `94.783` AF43) — corrispondenza esatta con `dropped 0`.
-
-  * **Albero Non-QoS isolato (`1:40`):** `1:41` (`AF11` UL: `20/20` pkt, `20.000 B`); `1:42` (`CS0`: `26.944` pkt UL e `17.305` pkt DL livellati esattamente a `10.00 Mbps` sotto carico `20 Mbps`, con `backlog 0b 0p` finale).
+* **Allineamento XDP** $\leftrightarrow$ **Linux TC HTB (tutte le 8 foglie verificate):** Precisione di `1000,00 B/pkt` grazie a `stab overhead` su `1:11` (`EF`), `1:12` (`CS5`), `1:21`/`1:22` (`AF41`/`AF43`), `1:31`/`1:32` (`AF31`/`AF33`), `1:41` (`AF11`) e `1:42` (`CS0`).
 
 * **Nota sul jitter del burst test su `veth`:** La fase burst da `~5–7 ms` può occasionalmente risentire del jitter dello scheduler software Python/kernel nella stima della durata d'invio. Le misure su `veth` validano la correttezza algoritmica, non le prestazioni di picco.
 
@@ -319,13 +324,17 @@ Eseguendo tutte e tre le suite (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `tes
 
 * **Classi HTB statiche rispetto a `update_qer`:** Il comando `update_qer` aggiorna istantaneamente i parametri Dual GCRA e i DSCP nel kernel XDP, ma le classi HTB sulle interfacce di uscita restano ai limiti configurati all'avvio. Ridurre l'MBR sotto il valore iniziale ha effetto immediato, mentre alzarlo oltre il ceil HTB resta limitato dallo shaper.
 
+* **Due foglie HTB separate per Verde/Giallo (`AFx1` / `AFx3`):** Le coppie `1:21`/`1:22` e `1:31`/`1:32` utilizzano due code foglia `fq_codel` distinte anziché un'unica coda AQM multi-soglia (es. WRED/GRED); sotto saturazione della classe padre ciò può introdurre riordinamento intra-flusso tra pacchetti Verdi e Gialli dello stesso micro-flusso.
+
+* **ECN in Downlink (*Compatibility Mode*):** In Uplink i 2 bit ECN dell'IP interno vengono preservati; in Downlink `encap_dl` inizializza a `0` i bit ECN dell'header esterno (comportamento compatibile con la *Compatibility Mode* di **RFC 6040 / RFC 9601**, non la *Normal Mode*).
+
 * **Checksum IPv4 interno (Uplink):** Il ricalcolo in `mark_dscp_checksum_ipv4hdr` assume header IPv4 standard senza opzioni ($\text{IHL} = 5$, 20 byte).
 
 * **Solo IPv4, MTU 1500, Control Plane semplificato:** Il protocollo UDP/JSON emula le primitive 3GPP N4/PFCP ma non implementa la codifica binaria PFCP completa né il supporto IPv6.
 
 * **Log ed eventi nel percorso caldo:** Le macro `info!` e la scrittura su `RingBuf` per ogni pacchetto GTP-U introducono overhead significativo e vanno rese opzionali (feature Cargo) prima dei benchmark ad alto packet-rate.
 
-* **Overhead HTB fisso:** `--strip-bytes-ul` / `--strip-bytes-dl` sottraggono un valore costante per pacchetto: non coprono frame con tag VLAN o encapsulazioni di lunghezza diversa da quella standard.
+* **Overhead HTB fisso:** `--strip-bytes-ul` / `--strip-bytes-dl` sottraggono un valore costante per pacchetto: non coprono frame con tag VLAN o incapsulazioni di lunghezza diversa da quella standard.
 
 ## 🛣️ Roadmap e Traguardi
 
@@ -343,11 +352,11 @@ Eseguendo tutte e tre le suite (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `tes
 
 * \[x\] **Inserimento dinamico del QFI:** Extension Header `0x85` in Downlink (validato su 6 bit).
 
-* \[x\] **Rate Limiting QoS (trTCM):** Dual GCRA per-CPU con *hard drop* per traffico rosso (MBR), in UL e DL.
+* \[x\] **Rate Limiting QoS (trTCM):** Dual GCRA per-CPU con *hard drop* per traffico rosso (MBR), in UL e DL, e supporto al cap MBR opzionale sui flussi Non-GBR (`cir == 0, pir > 0`).
 
-* \[x\] **Gestione Non-GBR / Non-QoS & Anti-Spoofing DSCP:** bypass dedicato (`CNT_NON_QOS`), marcatura attiva per tutte le classi e preservazione bit ECN.
+* \[x\] **Gestione Non-GBR / Non-QoS & Anti-Spoofing DSCP:** bypass dedicato (`CNT_NON_QOS`), marcatura attiva per tutte le classi e preservazione bit ECN in Uplink.
 
-* \[x\] **Mappatura Multi-Classe 5QI** $\rightarrow$ **DSCP (3GPP TS 23.501 / TS 29.244 + RFC 4594 / GSMA IR.34):** risoluzione nel Control Plane (`EF`, `CS5`, `AF41`/`AF43`, `AF31`/`AF33`, `AF11`, `CS0`) e shaper HTB + `fq_codel` a 4 classi (7 foglie) con maschera `0xfc`.
+* \[x\] **Mappatura Multi-Classe 5QI** $\rightarrow$ **DSCP (3GPP TS 23.501 / TS 29.244 + RFC 2474/4594/3246/2597/8100 + GSMA IR.34):** risoluzione nel Control Plane (`EF`, `CS5`, `AF41`/`AF43`, `AF31`/`AF33`, `AF11`, `CS0`) e shaper HTB a 4 macro-classi / **8 foglie (`prio 0..7`)** con `pfifo` dedicata su `1:11` (`EF`) e `1:12` (`CS5`) e `fq_codel` sulle restanti foglie.
 
 * \[x\] **Allineamento delle unità:** HTB che misura solo l'IP interno (`stab overhead` negativo).
 
@@ -355,7 +364,7 @@ Eseguendo tutte e tre le suite (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `tes
 
 * \[x\] **UPF Full-Duplex in un'unica istanza:** doppio attach XDP su `N3`/`N6` con dispatch su `IFACE_ROLE_MAP`, doppio shaper TC e contatori/tabelle separati per direzione (`COUNTERS_UL`/`DL`, `QFI_COUNTERS_UL`/`DL`).
 
-* \[x\] **Suite di test automatici complete** (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `test_cp_live.py`) con validazione a 0 FAIL su oltre 750.000 pacchetti.
+* \[x\] **Suite di test automatici complete** (`upf_ul_selftest.py`, `upf_dl_selftest.py`, `test_cp_live.py` con TEST 9 di isolamento `EF` vs `CS5` e cap MBR Non-GBR).
 
 * \[ \] **Ottimizzazione hot-path per benchmark:** disattivazione condizionale (feature Cargo / flag) di `info!` e `RingBuf` per pacchetto.
 

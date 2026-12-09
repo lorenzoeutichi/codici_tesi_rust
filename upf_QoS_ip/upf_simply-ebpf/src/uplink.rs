@@ -99,30 +99,38 @@ fn police_ul(qer_id: u32, ip_tot_length: u16) -> EsitoPolicing {
                         return NonQos(DSCP_BE);
                     }
                     let now = unsafe {bpf_ktime_get_ns() };
-                    let cost_ip_pkt_p = (ip_tot_length as u64 * qer.pir_ul.ns_per_byte) >> 30; // calcolo costo di picco
-                    let cost_ip_pkt_c = (ip_tot_length as u64 * qer.cir_ul.ns_per_byte) >> 30; // calcolo costo garantito
-
+                    
                     // Accesso sicuro e diretto: questa memoria è esclusiva della CPU corrente
-                    //Peak
+                    //Calcoli e controllo per il Peak (PIR)
+                    let cost_ip_pkt_p = (ip_tot_length as u64 * qer.pir_ul.ns_per_byte) >> 30; // calcolo costo di picco
                     let current_tat_pir = unsafe { (*ptr_qer).tat_pir_ul };
                     let time_base_pir = core::cmp::max(current_tat_pir, now);
                     let new_tat_pir = time_base_pir + cost_ip_pkt_p;
-                    // Committed
-                    let current_tat_cir = unsafe { (*ptr_qer).tat_cir_ul };
-                    let time_base_cir = core::cmp::max(current_tat_cir, now);
-                    let new_tat_cir = time_base_cir + cost_ip_pkt_c;
 
-                    // condizione ROSSO 
+                    // condizione ROSSO (supera MBR)
                     if new_tat_pir - now > qer.pir_ul.burst_tolerance_ns {
                         return Red; // Supera il burst: Drop QoS
                     }
-                    // Condizione GIALLO
-                    else if new_tat_cir - now > qer.cir_ul.burst_tolerance_ns {
+                    // Caso MBR > 0 ma GBR == 0 (es. Non-GBR con cap MBR su CS5):
+                    // il pacchetto ha rispettato il PIR, quindi non ha senso controllare il CIR.
+                    if qer.cir_ul.ns_per_byte == 0 {
+                        unsafe { (*ptr_qer).tat_pir_ul = new_tat_pir; }
+                        return Green(qer.dscp_green);
+                    }
+
+                    // CIR > 0: calcolo e controllo sul CIR
+                    let cost_ip_pkt_c = (ip_tot_length as u64 * qer.cir_ul.ns_per_byte) >> 30; // calcolo costo garantito
+                    let current_tat_cir = unsafe { (*ptr_qer).tat_cir_ul };
+                    let time_base_cir = core::cmp::max(current_tat_cir, now);
+                    let new_tat_cir = time_base_cir + cost_ip_pkt_c;
+                    
+                    // Condizione GIALLO (supera GBR, ma rispetta MBR)
+                    if new_tat_cir - now > qer.cir_ul.burst_tolerance_ns {
                         // superamento del CIR, ma non del PIR
                         unsafe { (*ptr_qer).tat_pir_ul = new_tat_pir; }                        
                         return Yellow(qer.dscp_yellow)
                     } 
-                    // Condizione VERDE
+                    // Condizione VERDE (rispetta entrambi)
                     else {
                         unsafe { (*ptr_qer).tat_pir_ul = new_tat_pir; }
                         unsafe { (*ptr_qer).tat_cir_ul = new_tat_cir; }

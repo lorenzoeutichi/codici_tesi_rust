@@ -84,29 +84,37 @@ fn police_dl(qer_id: u32, ip_tot_length: u16) -> EsitoPolicing {
                     }
                     
                     let now = unsafe {bpf_ktime_get_ns() };
-                    let cost_ip_pkt_p = (ip_tot_length as u64 * qer.pir_dl.ns_per_byte) >> 30;
-                    let cost_ip_pkt_c = (ip_tot_length as u64 * qer.cir_dl.ns_per_byte) >> 30;
                     
                     // Accesso sicuro e diretto: questa memoria è esclusiva della CPU corrente
                     // Peak
+                    let cost_ip_pkt_p = (ip_tot_length as u64 * qer.pir_dl.ns_per_byte) >> 30;
                     let current_tat_pir = unsafe { (*ptr_qer).tat_pir_dl };
                     let time_base_pir = core::cmp::max(current_tat_pir, now);
                     let new_tat_pir = time_base_pir + cost_ip_pkt_p;
-                    // Committed
+
+                    // Condizione ROSSO (supera MBR)
+                    if new_tat_pir - now > qer.pir_dl.burst_tolerance_ns {
+                        return Red;
+                    }
+                    // Caso MBR > 0 ma GBR == 0 per pkt Non-GBR:
+                    // il pkt ha rispettato il PIR, quindi non ha senso controllare il CIR.
+                    if qer.cir_dl.ns_per_byte == 0 {
+                        unsafe { (*ptr_qer).tat_pir_dl = new_tat_pir; }
+                        return Green(qer.dscp_green);
+                    }
+
+                    // CIR > 0: calcolo e controllo sul CIR
+                    let cost_ip_pkt_c = (ip_tot_length as u64 * qer.cir_dl.ns_per_byte) >> 30;
                     let current_tat_cir = unsafe { (*ptr_qer).tat_cir_dl };
                     let time_base_cir = core::cmp::max(current_tat_cir, now);
                     let new_tat_cir = time_base_cir + cost_ip_pkt_c;
 
-                    // Condizione ROSSO
-                    if new_tat_pir - now > qer.pir_dl.burst_tolerance_ns {
-                        return Red;
-                    }
-                    // Condizione GIALLO
-                    else if new_tat_cir - now > qer.cir_dl.burst_tolerance_ns {
+                    // Condizione GIALLO (supera GBR, ma rispetta MBR)
+                    if new_tat_cir - now > qer.cir_dl.burst_tolerance_ns {
                         unsafe { (*ptr_qer).tat_pir_dl = new_tat_pir; }
                         return Yellow(qer.dscp_yellow);
                     }
-                    // Condizione VERDE
+                    // Condizione VERDE (rispetta entrambi)
                     else {
                         unsafe { (*ptr_qer).tat_pir_dl = new_tat_pir; }
                         unsafe { (*ptr_qer).tat_cir_dl = new_tat_cir; }

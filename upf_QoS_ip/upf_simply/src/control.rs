@@ -145,8 +145,11 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                             if matches!(val, 5 | 6 | 7 | 8 | 9 | 69) && q.gbr_mbps != 0 {
                                 anyhow::bail!("5QI Non-GBR deve avere gbr = 0")
                             }
-                            if matches!(val, 2 | 4 | 66 | 67) && q.gbr_mbps == 0 && q.mbr_mbps > 0 {
-                                anyhow::bail!("5QI GBR deve avere gbr > 0 se mbr > 0");
+                            if matches!(val, 2 | 4 | 66 | 67) && q.mbr_mbps == 0  {
+                                anyhow::bail!("5QI GBR deve avere mbr > 0")
+                            }
+                            if matches!(val, 2 | 4 | 66 | 67) && (q.gbr_mbps == 0 && q.mbr_mbps > 0) {
+                                anyhow::bail!("5QI GBR deve avere gbr > 0 se mbr > 0")
                             }
                             val
                         }
@@ -193,8 +196,11 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                             if matches!(val, 5 | 6 | 7 | 8 | 9 | 69) && q.gbr_mbps != 0 {
                                 anyhow::bail!("5QI Non-GBR deve avere gbr = 0")
                             }
-                            if matches!(val, 2 | 4 | 66 | 67) && q.gbr_mbps == 0 && q.mbr_mbps > 0 {
-                                anyhow::bail!("5QI GBR deve avere gbr > 0 se mbr > 0");
+                            if matches!(val, 2 | 4 | 66 | 67) && q.mbr_mbps == 0  {
+                                anyhow::bail!("5QI GBR deve avere mbr > 0")
+                            }
+                            if matches!(val, 2 | 4 | 66 | 67) && (q.gbr_mbps == 0 && q.mbr_mbps > 0) {
+                                anyhow::bail!("5QI GBR deve avere gbr > 0 se mbr > 0")
                             }
                             val
                         }
@@ -243,7 +249,7 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                     if matches!(val, 2 | 4 | 66 | 67) && (mbr_ul_mbps == 0 && mbr_dl_mbps == 0) {
                         anyhow::bail!("5QI GBR deve avere mbr > 0")
                     }
-                    if matches!(val, 2 | 4 | 66 | 67) && ((gbr_ul_mbps == 0 && mbr_ul_mbps > 0) || (gbr_dl_mbps == 0 && mbr_dl_mbps > 0) || (mbr_ul_mbps == 0 && mbr_dl_mbps == 0)) {
+                    if matches!(val, 2 | 4 | 66 | 67) && ((gbr_ul_mbps == 0 && mbr_ul_mbps > 0) || (gbr_dl_mbps == 0 && mbr_dl_mbps > 0)) {
                         anyhow::bail!("5QI GBR deve avere gbr > 0 se mbr > 0")
                     }
                     val

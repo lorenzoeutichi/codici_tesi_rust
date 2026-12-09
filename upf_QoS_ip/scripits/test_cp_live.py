@@ -3,10 +3,11 @@
 Test live del Control Plane UDP (mini-PFCP) della UPF Full-Duplex.
 Valida gestione errori (inclusi vincoli 5QI/QFI), ciclo di vita sessioni UL/DL,
 cambio banda live, declassamento a Non-QoS, ramo Non-QoS puro, anti-spoofing TOS,
-isolamento parallelo e mappatura multi-classe 3GPP/RFC 4594/GSMA IR.34.
+isolamento parallelo (QoS vs Non-QoS e EF vs CS5), cap MBR Non-GBR e mappatura
+multi-classe 3GPP/RFC 4594/GSMA IR.34 (Variante A: 1:11 EF / 1:12 CS5).
 
 Eseguire sull'host con sudo mentre upf_simply e' attiva in Full-Duplex:
-    sudo python3 scripts/test_cp_live.py --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 --ef-rate 20
+    sudo python3 scripts/test_cp_live.py --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 --ef-rate 20 --sig-rate 5
 """
 import argparse
 import json
@@ -33,9 +34,9 @@ INNER_DPORT = 5000
 DL_DPORT = 6000
 GTP_PORT = 2152
 
-# Byte TOS (DSCP << 2) secondo 3GPP TS 23.501 + RFC 4594 / GSMA IR.34
-TOS_EF = 0xB8     # 5QI 1, 3, 65, 82..85  -> 1:10
-TOS_CS5 = 0xA0    # 5QI 5, 69             -> 1:10
+# Byte TOS (DSCP << 2) secondo 3GPP TS 23.501 + RFC 4594 / GSMA IR.34 (Variante A)
+TOS_EF = 0xB8     # 5QI 1, 3, 65, 82..85  -> 1:11 (parent 1:10, pfifo limit 32)
+TOS_CS5 = 0xA0    # 5QI 5, 69             -> 1:12 (parent 1:10, pfifo limit 64)
 TOS_AF41 = 0x88   # 5QI 2, 67 (Verde)     -> 1:21
 TOS_AF43 = 0x98   # 5QI 2, 67 (Giallo)    -> 1:22
 TOS_AF31 = 0x68   # 5QI 4, 66 (Verde)     -> 1:31
@@ -177,22 +178,26 @@ def worker_tx(
 
 
 def worker_tx_parallel(
-    qos_teid: int,
-    qos_rate: float,
-    nonqos_teid: int,
-    nonqos_rate: float,
+    teid1: int,
+    rate1: float,
+    teid2: int,
+    rate2: float,
     duration: float,
+    qfi1: int = 5,
+    qfi2: int = 9,
+    tos1: int = 0x00,
+    tos2: int = TOS_AF41,
 ):
     """Invia due flussi GTP-U interleaved sullo stesso socket e stessa CPU (CPU 2)."""
-    pkt_qos = build_gtpu_payload(
-        teid=qos_teid, qfi=5, inner_ip_len=1000, inner_tos=0x00, sport=4001
+    pkt1 = build_gtpu_payload(
+        teid=teid1, qfi=qfi1, inner_ip_len=1000, inner_tos=tos1, sport=4001
     )
-    pkt_nq = build_gtpu_payload(
-        teid=nonqos_teid, qfi=9, inner_ip_len=1000, inner_tos=TOS_AF41, sport=4002
+    pkt2 = build_gtpu_payload(
+        teid=teid2, qfi=qfi2, inner_ip_len=1000, inner_tos=tos2, sport=4002
     )
     flows = [
-        (pkt_qos, (qos_rate * 1_000_000) / (8.0 * 1000.0)),
-        (pkt_nq, (nonqos_rate * 1_000_000) / (8.0 * 1000.0)),
+        (pkt1, (rate1 * 1_000_000) / (8.0 * 1000.0)),
+        (pkt2, (rate2 * 1_000_000) / (8.0 * 1000.0)),
     ]
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dst = (UPF_N3_IP, GTP_PORT)
@@ -416,6 +421,27 @@ def tc_state(iface: str) -> tuple[dict[str, int], dict[str, int]]:
     return sent, backlog
 
 
+def tc_qdisc_drops(iface: str) -> dict[str, int]:
+    """Ritorna {handle: dropped_pkts} (es. {'11:': 0, '12:': 42}) da `tc -s qdisc show`."""
+    try:
+        txt = subprocess.run(
+            ["tc", "-s", "qdisc", "show", "dev", iface],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return {}
+    drops = {}
+    for blk in txt.split("qdisc ")[1:]:
+        parts = blk.split()
+        if len(parts) < 2:
+            continue
+        handle = parts[1]
+        m = re.search(r"dropped (\d+)", blk)
+        if m:
+            drops[handle] = int(m.group(1))
+    return drops
+
+
 def tc_classes(iface: str) -> dict[str, int]:
     return tc_state(iface)[0]
 
@@ -425,7 +451,7 @@ def tc_delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
 
 
 def wait_tc_drain(iface: str, classid: str = "1:42", timeout: float = 15.0):
-    """Attende che il backlog della classe TC (es. fq_codel 42:) si svuoti completamente."""
+    """Attende che il backlog della classe TC (es. fq_codel 42: o pfifo 12:) si svuoti."""
     t0 = time.monotonic()
     prev = tc_state(iface)[0].get(classid, 0)
     stable = 0
@@ -591,6 +617,10 @@ def run_parallel_ul_measure(
     tc_if: str | None = None,
     warm: float = 1.0,
     tail: float = 0.3,
+    qfi1: int = 5,
+    qfi2: int = 9,
+    tos1: int = 0x00,
+    tos2: int = TOS_AF41,
 ) -> tuple[dict, dict]:
     before = tc_classes(tc_if) if tc_if else {}
     rx = subprocess.Popen(
@@ -608,6 +638,8 @@ def run_parallel_ul_measure(
             "--worker-tx-parallel",
             "--teid", str(qos_teid), "--rate", str(qos_offer),
             "--teid2", str(nonqos_teid), "--rate2", str(nonqos_offer),
+            "--qfi", str(qfi1), "--qfi2", str(qfi2),
+            "--tos1", str(tos1), "--tos2", str(tos2),
             "--duration", str(duration),
         ],
         check=True,
@@ -632,6 +664,9 @@ def main():
     p.add_argument("--teid2", type=int, default=7778)
     p.add_argument("--ue-ip", default=UE_DL_NONQOS)
     p.add_argument("--qfi", type=int, default=9)
+    p.add_argument("--qfi2", type=int, default=9)
+    p.add_argument("--tos1", type=int, default=0)
+    p.add_argument("--tos2", type=int, default=TOS_AF41)
     p.add_argument("--rate", type=float, default=15.0)
     p.add_argument("--rate2", type=float, default=20.0)
     p.add_argument("--duration", type=float, default=3.5)
@@ -645,6 +680,7 @@ def main():
     p.add_argument("--gbr-ul", type=float, default=10.0, help="GBR UL configurato sulla UPF (Mbps)")
     p.add_argument("--non-qos-rate", type=float, default=10.0, help="--non-qos-rate della UPF (Mbps)")
     p.add_argument("--ef-rate", type=float, default=20.0, help="--ef-rate della UPF (Mbps)")
+    p.add_argument("--sig-rate", type=float, default=5.0, help="--sig-rate della UPF (Mbps)")
     p.add_argument("--tc-ul-if", default="veth-n6", help="Interfaccia egress UL (HTB)")
     p.add_argument("--tc-dl-if", default="veth-n3", help="Interfaccia egress DL (HTB)")
     args = p.parse_args()
@@ -653,7 +689,10 @@ def main():
         worker_tx(args.teid, args.qfi, args.rate, args.duration, args.count, args.inner_tos, args.sport)
         return
     if args.worker_tx_parallel:
-        worker_tx_parallel(args.teid, args.rate, args.teid2, args.rate2, args.duration)
+        worker_tx_parallel(
+            args.teid, args.rate, args.teid2, args.rate2, args.duration,
+            args.qfi, args.qfi2, args.tos1, args.tos2,
+        )
         return
     if args.worker_rx:
         worker_rx(args.duration, args.tx_dur, args.warm, args.tail)
@@ -666,6 +705,11 @@ def main():
         return
 
     ok_all = True
+    empty_flow = {
+        "pkts": 0, "bytes": 0, "green": 0, "yellow": 0, "non_qos": 0, "bad_csum": 0,
+        "tos_counts": {},
+        "steady": {"mbps": 0.0, "pkts": 0, "green": 0, "yellow": 0, "non_qos": 0, "tos_counts": {}},
+    }
 
     def check(label: str, cond: bool, detail: str = ""):
         nonlocal ok_all
@@ -860,12 +904,8 @@ def main():
             duration=4.0,
             tc_if=args.tc_ul_if,
         )
-        empty = {
-            "pkts": 0, "bytes": 0, "green": 0, "yellow": 0, "non_qos": 0, "bad_csum": 0,
-            "steady": {"mbps": 0.0, "pkts": 0, "green": 0, "yellow": 0, "non_qos": 0, "tos_counts": {}},
-        }
-        b_qos = par["by_sport"].get("4001", empty)
-        b_nq = par["by_sport"].get("4002", empty)
+        b_qos = par["by_sport"].get("4001", empty_flow)
+        b_nq = par["by_sport"].get("4002", empty_flow)
         mbps_qos = b_qos["steady"]["mbps"]
         mbps_nq2 = b_nq["steady"]["mbps"]
         s_qos = b_qos["steady"]
@@ -940,8 +980,8 @@ def main():
         dl_after, _ = run_dl_probe(ue_ip=UE_DL_NONQOS, target_teid=7002, count=10)
         check("Dopo delete_downlink: nessun pacchetto incapsulato", dl_after["pkts"] == 0, f"(rx={dl_after['pkts']})")
 
-        print("\n=== TEST 8: Mappatura multi-classe 5QI -> DSCP / TC (EF, CS5, AF3x, AF11) ===")
-        # 8a. 5QI = 82 (URLLC -> EF 0xB8, strict policing GBR == MBR, classe 1:10)
+        print("\n=== TEST 8: Mappatura multi-classe 5QI -> DSCP / TC (1:11 EF, 1:12 CS5, 1:3x AF3x, 1:41 AF11) ===")
+        # 8a. 5QI = 82 (URLLC -> EF 0xB8, strict policing GBR == MBR, classe 1:11, pfifo 11:)
         ef_rate_test = max(2, int(min(10, args.ef_rate)))
         r8_ef = send_cp(json.dumps({
             "cmd": "add_uplink", "teid": 5582, "far_id": 21, "far_action": "forward",
@@ -950,23 +990,27 @@ def main():
         }))
         check("5QI=82 (URLLC / EF, QFI=10) accettato", r8_ef.get("ok") is True)
 
+        qd_ef_before = tc_qdisc_drops(args.tc_ul_if)
         mbps_ef, st_ef, dcls_ef = run_rate_measure(
             teid=5582, offer_mbps=1.8 * ef_rate_test, duration=3.5, tc_if=args.tc_ul_if, qfi=10
         )
+        qd_ef_delta = tc_delta(qd_ef_before, tc_qdisc_drops(args.tc_ul_if))
         ef_cnt = st_ef["tos_counts"].get("0xb8", 0)
         check(
-            f"5QI=82 strict policing (~{ef_rate_test} Mbps, 100% EF 0xB8, classe 1:10)",
+            f"5QI=82 strict policing (~{ef_rate_test} Mbps, 100% EF 0xB8, classe 1:11, 0 drop pfifo 11:)",
             close(mbps_ef, ef_rate_test)
             and ef_cnt == st_ef["pkts"]
             and st_ef["pkts"] > 0
             and st_ef["bad_csum"] == 0
-            and dcls_ef.get("1:10", 0) > 0
-            and dcls_ef.get("1:21", 0) == 0,
-            f"(regime={mbps_ef:.2f} Mbps, ef={ef_cnt}/{st_ef['pkts']}, tc={dcls_ef})",
+            and dcls_ef.get("1:11", 0) > 0
+            and dcls_ef.get("1:12", 0) == 0
+            and dcls_ef.get("1:21", 0) == 0
+            and qd_ef_delta.get("11:", 0) == 0,
+            f"(regime={mbps_ef:.2f} Mbps, ef={ef_cnt}/{st_ef['pkts']}, tc={dcls_ef}, qd_drops={qd_ef_delta})",
         )
         send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5582}))
 
-        # 8b. 5QI = 5 (IMS Signalling Non-GBR -> CS5 0xA0, classe 1:10)
+        # 8b. 5QI = 5 (IMS Signalling Non-GBR -> CS5 0xA0, classe 1:12, pfifo 12:)
         r8_cs5 = send_cp(json.dumps({
             "cmd": "add_uplink", "teid": 5505, "far_id": 22, "far_action": "forward",
             "qos": {"five_qi": 5, "qer_id": 22, "qfi": 11, "gbr_mbps": 0, "mbr_mbps": 0},
@@ -976,11 +1020,12 @@ def main():
         st_cs5, dcls_cs5 = run_burst_probe(teid=5505, count=20, inner_tos=0x00, tc_if=args.tc_ul_if, qfi=11)
         cs5_cnt = st_cs5["tos_counts"].get("0xa0", 0)
         check(
-            "5QI=5 Non-GBR: 20/20 marcati CS5 (0xA0) e instradati in 1:10",
+            "5QI=5 Non-GBR: 20/20 marcati CS5 (0xA0) e instradati in 1:12 (0 su 1:11)",
             st_cs5["pkts"] == 20
             and cs5_cnt == 20
             and st_cs5["bad_csum"] == 0
-            and dcls_cs5.get("1:10", 0) >= 20,
+            and dcls_cs5.get("1:12", 0) >= 20
+            and dcls_cs5.get("1:11", 0) == 0,
             f"(rx={st_cs5['pkts']}, cs5={cs5_cnt}, bad_csum={st_cs5['bad_csum']}, tc={dcls_cs5})",
         )
         send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5505}))
@@ -1034,6 +1079,93 @@ def main():
             f"(rx={st_af11['pkts']}, af11={af11_cnt}, bad_csum={st_af11['bad_csum']}, tc={dcls_af11})",
         )
         send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5506}))
+
+        print("\n=== TEST 9: Isolamento parallelo EF (1:11) vs flood CS5 (1:12) + cap MBR Non-GBR ===")
+        r9_ef = send_cp(json.dumps({
+            "cmd": "add_uplink", "teid": 5582, "far_id": 21, "far_action": "forward",
+            "qos": {"five_qi": 82, "qer_id": 21, "qfi": 10,
+                    "gbr_mbps": ef_rate_test, "mbr_mbps": ef_rate_test, "burst_bytes": 15000},
+        }))
+        r9_cs5 = send_cp(json.dumps({
+            "cmd": "add_uplink", "teid": 5505, "far_id": 22, "far_action": "forward",
+            "qos": {"five_qi": 5, "qer_id": 22, "qfi": 11, "gbr_mbps": 0, "mbr_mbps": 0},
+        }))
+        check("Setup parallelo EF (5582) + CS5 Non-GBR (5505) accettato", r9_ef.get("ok") is True and r9_cs5.get("ok") is True)
+
+        qd_iso_before = tc_qdisc_drops(args.tc_ul_if)
+        cs5_flood = max(3.0 * args.sig_rate, args.sig_rate + 5.0)
+        par_rt, dcls_rt = run_parallel_ul_measure(
+            qos_teid=5582,
+            qos_offer=float(ef_rate_test),
+            nonqos_teid=5505,
+            nonqos_offer=cs5_flood,
+            duration=4.0,
+            tc_if=args.tc_ul_if,
+            qfi1=10,
+            qfi2=11,
+            tos1=0x00,
+            tos2=TOS_EF,  # anti-spoofing: CS5 arriva marcato 0xB8, deve uscire 0xA0 in 1:12
+        )
+        qd_iso_delta = tc_delta(qd_iso_before, tc_qdisc_drops(args.tc_ul_if))
+
+        b_ef = par_rt["by_sport"].get("4001", empty_flow)
+        b_cs5 = par_rt["by_sport"].get("4002", empty_flow)
+        mbps_ef_iso = b_ef["steady"]["mbps"]
+        mbps_cs5_iso = b_cs5["steady"]["mbps"]
+        ef_iso_cnt = b_ef["tos_counts"].get("0xb8", 0)
+        cs5_iso_cnt = b_cs5["tos_counts"].get("0xa0", 0)
+
+        check(
+            f"Isolamento - EF (5582) intatto su 1:11 (~{ef_rate_test} Mbps, 100% 0xB8, 0 drop pfifo 11:)",
+            close(mbps_ef_iso, ef_rate_test)
+            and ef_iso_cnt == b_ef["pkts"]
+            and b_ef["pkts"] > 0
+            and b_ef["bad_csum"] == 0
+            and dcls_rt.get("1:11", 0) > 0
+            and qd_iso_delta.get("11:", 0) == 0,
+            f"(regime={mbps_ef_iso:.2f} Mbps, ef={ef_iso_cnt}/{b_ef['pkts']}, qd_drops={qd_iso_delta})",
+        )
+        check(
+            f"Isolamento - Flood CS5 (5505) confinato su 1:12 (~{args.sig_rate:.0f} Mbps, 100% 0xA0, drop solo su pfifo 12:)",
+            close(mbps_cs5_iso, args.sig_rate)
+            and cs5_iso_cnt == b_cs5["pkts"]
+            and b_cs5["pkts"] > 0
+            and b_cs5["bad_csum"] == 0
+            and dcls_rt.get("1:12", 0) > 0
+            and qd_iso_delta.get("12:", 0) > 0,
+            f"(regime={mbps_cs5_iso:.2f} Mbps, cs5={cs5_iso_cnt}/{b_cs5['pkts']}, tc={dcls_rt}, qd_drops={qd_iso_delta})",
+        )
+        wait_tc_drain(args.tc_ul_if, "1:12")
+
+        # 9b. Cap MBR per SDF in XDP su Non-GBR (5QI=5, gbr=0, mbr=cs5_cap -> ramo cir == 0 in uplink.rs)
+        cs5_cap = max(1, int(min(2, args.sig_rate)))
+        r9_cap = send_cp(json.dumps({
+            "cmd": "update_qer", "five_qi": 5, "qer_id": 22, "qfi": 11,
+            "gbr_ul_mbps": 0, "mbr_ul_mbps": cs5_cap, "burst_bytes": 15000,
+        }))
+        check(f"update_qer Non-GBR 5QI=5 con cap MBR={cs5_cap} Mbps (gbr=0) accettato", r9_cap.get("ok") is True)
+
+        qd_cap_before = tc_qdisc_drops(args.tc_ul_if)
+        mbps_cs5_cap, st_cs5_cap, dcls_cs5_cap = run_rate_measure(
+            teid=5505, offer_mbps=max(10.0, 4.0 * cs5_cap), duration=3.0,
+            inner_tos=TOS_EF, tc_if=args.tc_ul_if, qfi=11,
+        )
+        qd_cap_delta = tc_delta(qd_cap_before, tc_qdisc_drops(args.tc_ul_if))
+        cs5_cap_cnt = st_cs5_cap["tos_counts"].get("0xa0", 0)
+        check(
+            f"5QI=5 con MBR={cs5_cap} Mbps policed in XDP (100% CS5 0xA0, classe 1:12, 0 drop pfifo 12:)",
+            close(mbps_cs5_cap, cs5_cap)
+            and cs5_cap_cnt == st_cs5_cap["pkts"]
+            and st_cs5_cap["pkts"] > 0
+            and st_cs5_cap["bad_csum"] == 0
+            and dcls_cs5_cap.get("1:12", 0) > 0
+            and dcls_cs5_cap.get("1:11", 0) == 0
+            and qd_cap_delta.get("12:", 0) == 0,
+            f"(regime={mbps_cs5_cap:.2f} Mbps, cs5={cs5_cap_cnt}/{st_cs5_cap['pkts']}, tc={dcls_cs5_cap}, qd_drops={qd_cap_delta})",
+        )
+
+        send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5582}))
+        send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5505}))
 
     finally:
         for cmd in (

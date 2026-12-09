@@ -44,6 +44,8 @@ struct Opt {
     link_rate: u64,
     #[clap(long, default_value_t = 20)]
     ef_rate: u64,
+    #[clap(long, default_value_t = 5)]
+    sig_rate: u64,
 
 }
 
@@ -57,12 +59,14 @@ fn get_ifindex(iface: &str) -> anyhow::Result<u32> {
 }
 
 // funzione che invoca i comandi TC
-fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate: u64, ef_rate: u64, strip_bytes: u32) -> anyhow::Result<()> {
+fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate: u64, ef_rate: u64, strip_bytes: u32, sig_rate: u64) -> anyhow::Result<()> {
     let mbr_bps = mbr * 1_000_000;
     let gbr_bps = gbr * 1_000_000;
     let non_qos_rate_bps = non_qos_rate * 1_000_000;
     let link_rate_bps = link_rate * 1_000_000;
     let ef_rate_bps = ef_rate * 1_000_000;
+    let sig_rate_bps = sig_rate * 1_000_000;
+    let rt_sig_bps = (sig_rate + ef_rate) * 1_000_000;
     println!("Configurazione Traffic Control (HTB Shaper) su {} (MBR: {} Mbps, GBR: {} Mbps, Non-GBR: {} Mbps)...", iface, mbr, gbr, non_qos_rate);
 
     // Formattazione per tc (es. "100000000bit")
@@ -71,6 +75,8 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
     let non_gbr_str = format!("{}bit", non_qos_rate_bps);
     let link_rate_str = format!("{}bit", link_rate_bps);
     let ef_rate_str = format!("{}bit", ef_rate_bps);
+    let sig_rate_str = format!("{}bit", sig_rate_bps);
+    let rt_sig_str = format!("{}bit", rt_sig_bps);
     
     // Assegniamo una rate minima di sussistenza alla coda Gialla QoS (es. 1% dell'MBR) 
     // per rispettare i vincoli di HTB senza rubare banda al GBR.
@@ -95,34 +101,38 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
         // Classe Padre limitata alla banda fisica 
         format!("tc class add dev {} parent 1: classid 1:1 htb rate {} ceil {} burst 15000b cburst 15000b", iface, link_rate_str, link_rate_str),
 
-        // Classe 1 - Real-Time (1:10)
-        format!("tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b prio 0", iface, ef_rate_str, ef_rate_str),
+        // Classe 1 (Padre) - Real Time / Signaling (1:10)
+        format!("tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b", iface, rt_sig_str, rt_sig_str),
+        // Coda Real Time (EF) (1:11)
+        format!("tc class add dev {} parent 1:10 classid 1:11 htb rate {} ceil {} burst 15000b cburst 15000b prio 0", iface, ef_rate_str, ef_rate_str),
+        // Coda Signaling (CS5)) (1:12)
+        format!("tc class add dev {} parent 1:10 classid 1:12 htb rate {} ceil {} burst 15000b cburst 15000b prio 1", iface, sig_rate_str, sig_rate_str),
 
         // Classe 2 - Conversation / MC video (1:20)
         format!("tc class add dev {} parent 1:1 classid 1:20 htb rate {} ceil {} burst 15000b cburst 15000b", iface, mbr_str, mbr_str),
         // Coda Verde (1:21)
-        format!("tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 1", iface, gbr_str, mbr_str),
+        format!("tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 2", iface, gbr_str, mbr_str),
         // Coda Gialla (1:22)
-        format!("tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 2", iface, excess_str, mbr_str),
+        format!("tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 3", iface, excess_str, mbr_str),
 
         // Classe 3 - Bufferd Video / MC data (1:30)
         format!("tc class add dev {} parent 1:1 classid 1:30 htb rate {} ceil {} burst 15000b cburst 15000b", iface, mbr_str, mbr_str),
         // Coda Verde (1:31)
-        format!("tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 3", iface, gbr_str, mbr_str),
+        format!("tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 4", iface, gbr_str, mbr_str),
         // Coda Gialla (1:32)
-        format!("tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 4", iface, excess_str, mbr_str),
-
+        format!("tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 5", iface, excess_str, mbr_str),
 
         // Non-QoS Shaper
         // Classe 4 - Non-GBR / Best Effort (1:40)
         format!("tc class add dev {} parent 1: classid 1:40 htb rate {} ceil {} burst 15000b cburst 15000b", iface, non_gbr_str, non_gbr_str),
         // Coda Verde (1:41)
-        format!("tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 5", iface,non_qos_excess_str, non_gbr_str),
+        format!("tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 6", iface,non_qos_excess_str, non_gbr_str),
         // Coda Gialla (1:42)
-        format!("tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 6", iface, non_qos_excess_str, non_gbr_str),
+        format!("tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 7", iface, non_qos_excess_str, non_gbr_str),
         
         // Classi foglia fq_codel per assicurare che il traffico consentito venga consegnato con la massima equità e la minima latenza possibile.
-        format!("tc qdisc add dev {} parent 1:10 handle 10: fq_codel", iface),
+        format!("tc qdisc add dev {} parent 1:11 handle 11: pfifo limit 32", iface),
+        format!("tc qdisc add dev {} parent 1:12 handle 12: pfifo limit 64", iface),
         format!("tc qdisc add dev {} parent 1:21 handle 21: fq_codel", iface),
         format!("tc qdisc add dev {} parent 1:22 handle 22: fq_codel", iface),
         format!("tc qdisc add dev {} parent 1:31 handle 31: fq_codel", iface),
@@ -133,8 +143,8 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
         // format!("tc qdisc add dev {} parent 1:10 handle 10: pfifo limit 100", iface),
         // format!("tc qdisc add dev {} parent 1:20 handle 20: pfifo limit 100", iface),
 
-        format!("tc filter add dev {} protocol ip parent 1:0 prio 1 u32 match ip tos 0xB8 0xfc flowid 1:10", iface),
-        format!("tc filter add dev {} protocol ip parent 1:0 prio 2 u32 match ip tos 0xA0 0xfc flowid 1:10", iface),
+        format!("tc filter add dev {} protocol ip parent 1:0 prio 1 u32 match ip tos 0xB8 0xfc flowid 1:11", iface),
+        format!("tc filter add dev {} protocol ip parent 1:0 prio 2 u32 match ip tos 0xA0 0xfc flowid 1:12", iface),
         format!("tc filter add dev {} protocol ip parent 1:0 prio 3 u32 match ip tos 0x88 0xfc flowid 1:21", iface),
         format!("tc filter add dev {} protocol ip parent 1:0 prio 4 u32 match ip tos 0x98 0xfc flowid 1:22", iface),
         format!("tc filter add dev {} protocol ip parent 1:0 prio 5 u32 match ip tos 0x68 0xfc flowid 1:31", iface),
@@ -181,7 +191,8 @@ async fn main() -> anyhow::Result<()> {
             strip_bytes_ul,
             cp_addr,
             link_rate,
-            ef_rate} = opt;
+            ef_rate,
+            sig_rate} = opt;
     env_logger::init();
     
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
@@ -294,8 +305,8 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to attach the XDP program with default mode - try changing XdpMode::default() to XdpMode::Skb")?;
 
     // lo shaper va messo sull'interfaccia di USCITA del tunnel
-    let _ = setup_tc_shaper(&iface_dn, mbr_ul, gbr_ul, non_qos_rate, link_rate, ef_rate, strip_bytes_ul);
-    let _ = setup_tc_shaper(&iface_ran, mbr_dl, gbr_dl, non_qos_rate, link_rate, ef_rate, strip_bytes_dl);
+    let _ = setup_tc_shaper(&iface_dn, mbr_ul, gbr_ul, non_qos_rate, link_rate, ef_rate, strip_bytes_ul, sig_rate);
+    let _ = setup_tc_shaper(&iface_ran, mbr_dl, gbr_dl, non_qos_rate, link_rate, ef_rate, strip_bytes_dl, sig_rate);
 
     println!("In ascolto dei pacchetti..... Premi Ctrl +C per uscire");
 
