@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 Test live del Control Plane UDP (mini-PFCP) della UPF Full-Duplex.
-Valida gestione errori (inclusi vincoli 5QI/QFI), ciclo di vita sessioni UL/DL,
-cambio banda live, declassamento a Non-QoS, ramo Non-QoS puro, anti-spoofing TOS,
-isolamento parallelo (QoS vs Non-QoS e EF vs CS5), cap MBR Non-GBR e mappatura
-multi-classe 3GPP/RFC 4594/GSMA IR.34 (Variante A: 1:11 EF / 1:12 CS5).
+Valida gestione errori (inclusi vincoli 5QI/QFI e Network Instance), ciclo di
+vita sessioni UL/DL, cambio banda live, declassamento a Non-QoS, ramo Non-QoS
+puro, anti-spoofing TOS, isolamento parallelo (QoS vs Non-QoS e EF vs CS5),
+cap MBR Non-GBR, mappatura multi-classe 3GPP/RFC 4594/GSMA IR.34 (Variante A:
+1:11 EF / 1:12 CS5), Network Instance simboliche e Gate Status UL/DL live.
 
 Eseguire sull'host con sudo mentre upf_simply e' attiva in Full-Duplex:
     sudo python3 scripts/test_cp_live.py --mbr-ul 20 --gbr-ul 10 --non-qos-rate 10 --ef-rate 20 --sig-rate 5
@@ -719,7 +720,7 @@ def main():
         print(f"[{status}] {label} {detail}")
 
     try:
-        print("\n=== TEST 1: Robustezza errori (JSON, QFI, 5QI, burst, policy EF/GBR/Non-GBR) ===")
+        print("\n=== TEST 1: Robustezza errori (JSON, QFI, 5QI, burst, policy EF/GBR/Non-GBR, Network Instance) ===")
         r1 = send_cp('{"cmd":"add_uplink","teid":"non_valido"}')
         check("JSON malformato rifiutato", r1.get("ok") is False)
 
@@ -770,6 +771,19 @@ def main():
             "qos": {"five_qi": 2, "qer_id": 11, "qfi": 5, "gbr_mbps": 0, "mbr_mbps": 10},
         }))
         check("5QI GBR (2) con GBR=0 e MBR>0 rifiutato", r2_gbr0.get("ok") is False)
+
+        r2_ni_ul = send_cp(json.dumps({
+            "cmd": "add_uplink", "teid": 6674, "far_id": 11,
+            "network_instance": "dnn_inesistente", "qos": None,
+        }))
+        check("add_uplink con network_instance sconosciuta rifiutato", r2_ni_ul.get("ok") is False)
+
+        r2_ni_dl = send_cp(json.dumps({
+            "cmd": "add_downlink", "ue_ip": UE_DL_NONQOS, "far_id": 11,
+            "peer_ip": GNB_N3_IP, "peer_teid": 7099, "local_ip": UPF_N3_IP,
+            "network_instance": "dnn_inesistente", "qos": None,
+        }))
+        check("add_downlink con network_instance sconosciuta rifiutato", r2_ni_dl.get("ok") is False)
 
         print("\n=== TEST 2: Creazione sessione QoS live (TEID 5555, default 5QI=2 -> AF41 0x88) ===")
         before, _ = run_burst_probe(teid=5555, count=20)
@@ -1167,6 +1181,139 @@ def main():
         send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5582}))
         send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5505}))
 
+        print("\n=== TEST 10: Network Instance simboliche ('internet'/'ran') + Gate Status UL/DL live ===")
+        # 10a. Setup bidirezionale condividendo QER 30 (5QI=5 Non-GBR) con Network Instance esplicite
+        r10_ul = send_cp(json.dumps({
+            "cmd": "add_uplink", "teid": 5510, "far_id": 30, "far_action": "forward",
+            "network_instance": "internet",
+            "qos": {"five_qi": 5, "qer_id": 30, "qfi": 14, "gbr_mbps": 0, "mbr_mbps": 0, "gate_status": "open"},
+        }))
+        check("add_uplink con network_instance='internet' e gate_status='open' accettato", r10_ul.get("ok") is True)
+
+        r10_dl = send_cp(json.dumps({
+            "cmd": "add_downlink", "ue_ip": UE_DL_NONQOS, "far_id": 31, "far_action": "forward",
+            "peer_ip": GNB_N3_IP, "peer_teid": 7010, "local_ip": UPF_N3_IP,
+            "network_instance": "ran",
+            "qos": {"five_qi": 5, "qer_id": 30, "qfi": 14, "gbr_mbps": 0, "mbr_mbps": 0, "gate_status": "open"},
+        }))
+        check("add_downlink con network_instance='ran' e gate_status='open' accettato", r10_dl.get("ok") is True)
+
+        g_ul_open, dcls_g_ul = run_burst_probe(teid=5510, count=20, tc_if=args.tc_ul_if, qfi=14)
+        check(
+            "Baseline UL (NI='internet', gate_ul=open): 20/20 CS5 (0xA0) in 1:12",
+            g_ul_open["pkts"] == 20
+            and g_ul_open["tos_counts"].get("0xa0", 0) == 20
+            and g_ul_open["bad_csum"] == 0
+            and dcls_g_ul.get("1:12", 0) >= 20,
+            f"(rx={g_ul_open['pkts']}, cs5={g_ul_open['tos_counts'].get('0xa0', 0)}, tc={dcls_g_ul})",
+        )
+
+        g_dl_open, dcls_g_dl = run_dl_probe(
+            ue_ip=UE_DL_NONQOS, target_teid=7010, count=20, tc_if=args.tc_dl_if
+        )
+        check(
+            "Baseline DL (NI='ran', gate_dl=open): 20/20 encap QFI=14, CS5 (0xA0) in 1:12",
+            g_dl_open["pkts"] == 20
+            and g_dl_open["tos_counts"].get("0xa0", 0) == 20
+            and g_dl_open["qfis"].get("14", 0) == 20
+            and g_dl_open["bad_outer_csum"] == 0
+            and dcls_g_dl.get("1:12", 0) >= 20,
+            f"(rx={g_dl_open['pkts']}, cs5={g_dl_open['tos_counts'].get('0xa0', 0)}, qfis={g_dl_open['qfis']}, tc={dcls_g_dl})",
+        )
+
+        # 10b. Chiusura solo gate_ul (DL deve restare aperto)
+        r10_c_ul = send_cp(json.dumps({
+            "cmd": "update_qer", "five_qi": 5, "qer_id": 30, "qfi": 14,
+            "gbr_ul_mbps": 0, "mbr_ul_mbps": 0, "gbr_dl_mbps": 0, "mbr_dl_mbps": 0,
+            "gate_ul": "closed", "gate_dl": "open",
+        }))
+        check("update_qer gate_ul='closed', gate_dl='open' accettato", r10_c_ul.get("ok") is True)
+
+        g_ul_closed, dcls_g_ul_c = run_burst_probe(teid=5510, count=20, tc_if=args.tc_ul_if, qfi=14)
+        check(
+            "gate_ul=closed (Non-GBR): 0/20 decapsulati (drop XDP prima del bypass)",
+            g_ul_closed["pkts"] == 0 and dcls_g_ul_c.get("1:12", 0) == 0,
+            f"(rx={g_ul_closed['pkts']}, tc={dcls_g_ul_c})",
+        )
+
+        g_dl_still_open, dcls_g_dl_so = run_dl_probe(
+            ue_ip=UE_DL_NONQOS, target_teid=7010, count=20, tc_if=args.tc_dl_if
+        )
+        check(
+            "Indipendenza Gate: con gate_ul=closed, DL resta aperto (20/20 incapsulati)",
+            g_dl_still_open["pkts"] == 20
+            and g_dl_still_open["tos_counts"].get("0xa0", 0) == 20
+            and g_dl_still_open["bad_outer_csum"] == 0
+            and dcls_g_dl_so.get("1:12", 0) >= 20,
+            f"(rx={g_dl_still_open['pkts']}, tc={dcls_g_dl_so})",
+        )
+
+        # 10c. Riapertura gate_ul + chiusura solo gate_dl
+        r10_c_dl = send_cp(json.dumps({
+            "cmd": "update_qer", "five_qi": 5, "qer_id": 30, "qfi": 14,
+            "gbr_ul_mbps": 0, "mbr_ul_mbps": 0, "gbr_dl_mbps": 0, "mbr_dl_mbps": 0,
+            "gate_ul": "open", "gate_dl": "closed",
+        }))
+        check("update_qer gate_ul='open', gate_dl='closed' accettato", r10_c_dl.get("ok") is True)
+
+        g_ul_reopen, dcls_g_ul_ro = run_burst_probe(teid=5510, count=20, tc_if=args.tc_ul_if, qfi=14)
+        check(
+            "Riapertura gate_ul=open: ripristino immediato 20/20 senza ricreare PDR",
+            g_ul_reopen["pkts"] == 20
+            and g_ul_reopen["tos_counts"].get("0xa0", 0) == 20
+            and g_ul_reopen["bad_csum"] == 0
+            and dcls_g_ul_ro.get("1:12", 0) >= 20,
+            f"(rx={g_ul_reopen['pkts']}, tc={dcls_g_ul_ro})",
+        )
+
+        g_dl_closed, dcls_g_dl_c = run_dl_probe(
+            ue_ip=UE_DL_NONQOS, target_teid=7010, count=20, tc_if=args.tc_dl_if
+        )
+        check(
+            "gate_dl=closed (Non-GBR): 0/20 incapsulati (drop XDP prima del bypass)",
+            g_dl_closed["pkts"] == 0 and dcls_g_dl_c.get("1:12", 0) == 0,
+            f"(rx={g_dl_closed['pkts']}, tc={dcls_g_dl_c})",
+        )
+
+        # 10d. Riapertura completa su flusso GBR (5QI=2, 5/10 Mbps) + chiusura bilaterale GBR
+        r10_gbr_open = send_cp(json.dumps({
+            "cmd": "update_qer", "five_qi": 2, "qer_id": 30, "qfi": 14,
+            "gbr_ul_mbps": 5, "mbr_ul_mbps": 10, "gbr_dl_mbps": 5, "mbr_dl_mbps": 10,
+            "burst_bytes": 15000, "gate_ul": "open", "gate_dl": "open",
+        }))
+        check("update_qer GBR (5QI=2, 5/10) con gate_ul='open', gate_dl='open' accettato", r10_gbr_open.get("ok") is True)
+
+        g_dl_reopen, _ = run_dl_probe(ue_ip=UE_DL_NONQOS, target_teid=7010, count=20, tc_if=args.tc_dl_if)
+        g_ul_gbr, _ = run_burst_probe(teid=5510, count=20, tc_if=args.tc_ul_if, qfi=14)
+        check(
+            "Riapertura gate_dl=open su GBR 5QI=2: 20/20 AF41 (0x88) in DL e UL",
+            g_dl_reopen["pkts"] == 20
+            and g_dl_reopen["green"] == 20
+            and g_dl_reopen["bad_outer_csum"] == 0
+            and g_ul_gbr["pkts"] == 20
+            and g_ul_gbr["green"] == 20
+            and g_ul_gbr["bad_csum"] == 0,
+            f"(dl_rx={g_dl_reopen['pkts']}, dl_af41={g_dl_reopen['green']}, ul_rx={g_ul_gbr['pkts']}, ul_af41={g_ul_gbr['green']})",
+        )
+
+        r10_gbr_closed = send_cp(json.dumps({
+            "cmd": "update_qer", "five_qi": 2, "qer_id": 30, "qfi": 14,
+            "gbr_ul_mbps": 5, "mbr_ul_mbps": 10, "gbr_dl_mbps": 5, "mbr_dl_mbps": 10,
+            "burst_bytes": 15000, "gate_ul": "closed", "gate_dl": "closed",
+        }))
+        check("update_qer GBR (5QI=2) con entrambi i gate 'closed' accettato", r10_gbr_closed.get("ok") is True)
+
+        g_ul_gbr_c, _ = run_burst_probe(teid=5510, count=20, tc_if=args.tc_ul_if, qfi=14)
+        g_dl_gbr_c, _ = run_dl_probe(ue_ip=UE_DL_NONQOS, target_teid=7010, count=20, tc_if=args.tc_dl_if)
+        check(
+            "Gate chiuso su GBR 5QI=2: 0/20 in UL e 0/20 in DL",
+            g_ul_gbr_c["pkts"] == 0 and g_dl_gbr_c["pkts"] == 0,
+            f"(ul_rx={g_ul_gbr_c['pkts']}, dl_rx={g_dl_gbr_c['pkts']})",
+        )
+
+        send_cp(json.dumps({"cmd": "delete_uplink", "teid": 5510}))
+        send_cp(json.dumps({"cmd": "delete_downlink", "ue_ip": UE_DL_NONQOS}))
+
     finally:
         for cmd in (
             {"cmd": "delete_uplink", "teid": 5555},
@@ -1176,6 +1323,7 @@ def main():
             {"cmd": "delete_uplink", "teid": 5505},
             {"cmd": "delete_uplink", "teid": 5504},
             {"cmd": "delete_uplink", "teid": 5506},
+            {"cmd": "delete_uplink", "teid": 5510},
             {"cmd": "delete_downlink", "ue_ip": UE_DL_NONQOS},
         ):
             try:

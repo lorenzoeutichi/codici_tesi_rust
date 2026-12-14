@@ -26,6 +26,9 @@ pub struct Pdr {
     pub _pad: [u8; 3],
 }
 
+pub const GATE_OPEN: u8 = 0;
+pub const GATE_CLOSED: u8 = 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Far {
@@ -36,6 +39,7 @@ pub struct Far {
     pub peer_ip: u32,
     pub peer_teid: u32,
     pub local_ip: u32,
+    pub network_instance: u32,
 
 }
 
@@ -49,7 +53,9 @@ pub struct Qer {
     pub five_qi: u8,
     pub dscp_green: u8,
     pub dscp_yellow: u8,
-    pub _pad: [u8; 4],
+    pub gate_ul: u8,
+    pub gate_dl: u8,
+    pub _pad: [u8; 2],
     pub cir_ul: BucketParam,
     pub pir_ul: BucketParam,
     pub cir_dl: BucketParam,
@@ -115,5 +121,6 @@ pub const CNT_ERR: u32 = 8; // racchiude tutti gli errori generici sui pkts
 pub const CNT_DROP_QOS: u32 = 9;
 pub const CNT_NO_QER: u32 = 10;
 pub const CNT_NON_QOS: u32 = 11;
-pub const CNT_MAX: u32 = 12;
+pub const CNT_DROP_GATE: u32 = 12;
+pub const CNT_MAX: u32 = 13;
 

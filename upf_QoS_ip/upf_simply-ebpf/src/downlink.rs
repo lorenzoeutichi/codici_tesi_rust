@@ -1,7 +1,7 @@
 use aya_ebpf::{bindings::xdp_action::{XDP_DROP, XDP_PASS}, helpers::generated::{bpf_ktime_get_ns, bpf_xdp_adjust_head}, programs::XdpContext};
 use aya_log_ebpf::info;
 use network_types::{eth::EthHdr, ip::Ipv4Hdr, udp::UdpHdr};
-use upf_simply_common::{CNT_DROP_FAR, CNT_DROP_QOS, CNT_ENCAP, CNT_ERR, CNT_FORWARD, CNT_NO_FAR, CNT_NO_PDR, CNT_NO_QER, CNT_NO_QFI, CNT_NON_QOS, DSCP_BE, FAR_FORWARD, Far};
+use upf_simply_common::{CNT_DROP_FAR, CNT_DROP_GATE, CNT_DROP_QOS, CNT_ENCAP, CNT_ERR, CNT_FORWARD, CNT_NO_FAR, CNT_NO_PDR, CNT_NO_QER, CNT_NO_QFI, CNT_NON_QOS, DSCP_BE, FAR_FORWARD, Far, GATE_CLOSED};
 use crate::{gtp::GtpV1Hdr, maps::{DL_PDR_MAP, FAR_MAP, QER_MAP, QER_STATE_MAP, count_dl, count_qfi_dl}, net::{EsitoPolicing::{self, Green, NonQos, Red, Yellow}, Ipv4Info, ptr_at_mut}};
 
 
@@ -30,7 +30,11 @@ pub fn handle(ctx: &XdpContext, eth_hdr: EthHdr, ip: Ipv4Info) -> Result<u32, u3
                 None => return Err(CNT_NO_FAR),
                 Some(far) => match far.action {
                     FAR_FORWARD => {
-                        
+                        let ingress_if = unsafe { (*ctx.ctx).ingress_ifindex };
+                        if far.network_instance == 0 || far.network_instance == ingress_if {
+                            count_dl(CNT_DROP_FAR);
+                            return Ok(XDP_DROP);
+                        }
                         let dscp = match police_dl(pdr.qer_id, ip.total_length) {
                             Red => {
                                 count_dl(CNT_DROP_QOS);
@@ -39,6 +43,10 @@ pub fn handle(ctx: &XdpContext, eth_hdr: EthHdr, ip: Ipv4Info) -> Result<u32, u3
                             Green(d) => d,
                             Yellow(d) => d,
                             NonQos(d) => d,
+                            EsitoPolicing::GateClosed => {
+                                count_dl(CNT_DROP_GATE);
+                                return Ok(XDP_DROP);
+                            }
                         };
                         if far.outer_hdr_creation == 1 {
                             return encap_dl (ctx, ip.total_length, far, eth_hdr, qfi, dscp)
@@ -69,6 +77,9 @@ fn police_dl(qer_id: u32, ip_tot_length: u16) -> EsitoPolicing {
             return NonQos(DSCP_BE)
         }
         Some(qer) => {
+            if qer.gate_dl == GATE_CLOSED {
+                return EsitoPolicing::GateClosed;
+            }
             if qer.pir_dl.ns_per_byte == 0 {
                 count_dl(CNT_NON_QOS);
                 return NonQos(qer.dscp_green)

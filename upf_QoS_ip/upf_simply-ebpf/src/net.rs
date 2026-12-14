@@ -10,6 +10,7 @@ pub enum EsitoPolicing {
     Green(u8),
     Yellow(u8),
     Red,
+    GateClosed,
 }
 
 #[derive(Clone, Copy)]

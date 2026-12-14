@@ -10,11 +10,14 @@ use upf_simply_common::DSCP_AF43;
 use upf_simply_common::DSCP_BE;
 use upf_simply_common::DSCP_CS5;
 use upf_simply_common::DSCP_EF;
+use upf_simply_common::GATE_CLOSED;
+use upf_simply_common::GATE_OPEN;
 use upf_simply_common::{BucketParam, FAR_DROP, FAR_FORWARD, Far, Pdr, Qer, QerState};
 use std::sync::Arc;
 use std::sync::Mutex;
 use aya::maps::{HashMap, PerCpuValues};
 use aya::maps::PerCpuHashMap;
+use std::collections::HashMap as StdHashMap;
 
 
 fn default_burst_bytes() -> u64 {
@@ -45,6 +48,20 @@ pub enum FarAction {
     Drop,
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateStatus {
+    #[default]
+    Open,
+    Closed,
+}
+fn gate_status_to_u8(gate: GateStatus) -> u8 {
+    match gate {
+        GateStatus::Open => GATE_OPEN,
+        GateStatus::Closed => GATE_CLOSED,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct QosParams {
     #[serde(default)]
@@ -55,6 +72,8 @@ pub struct QosParams {
     pub mbr_mbps: u64,
     #[serde(default = "default_burst_bytes")]
     pub burst_bytes: u64,
+    #[serde(default)]
+    pub gate_status: GateStatus,
 }
 
 #[derive(Clone)]
@@ -64,8 +83,21 @@ pub struct ControlState {
     pub far_map: Arc<Mutex<HashMap<aya::maps::MapData, u32, Far>>>,
     pub qer_map: Arc<Mutex<HashMap<aya::maps::MapData, u32, Qer>>>,
     pub qer_state_map: Arc<Mutex<PerCpuHashMap<aya::maps::MapData, u32, QerState>>>,
+    pub network_instances: Arc<StdHashMap<String, u32>>,
+    pub default_ul_ni: u32, // ifindex di iface_dn (es. veth-n6)
+    pub default_dl_ni: u32, // ifindex di iface_ran (es. veth-n3)
     pub num_cpus: u64,
     pub cpu_div: u64,
+}
+fn resolve_network_instance(state: &ControlState, ni: Option<&str>, default_ifindex: u32) -> anyhow::Result<u32> {
+    match ni {
+        None => Ok(default_ifindex),
+        Some(name) => state
+            .network_instances
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Network Instance sconosciuta: '{}'", name)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +111,8 @@ pub enum ControlCommand {
         far_action: FarAction,
         #[serde(default = "default_true")]
         outer_hdr_removed: bool,
+        #[serde(default)] 
+        network_instance: Option<String>,
         qos: Option<QosParams>,
     },
 
@@ -90,6 +124,8 @@ pub enum ControlCommand {
         peer_ip: Ipv4Addr,
         peer_teid: u32,
         local_ip: Ipv4Addr,
+        #[serde(default)] 
+        network_instance: Option<String>,
         #[serde(default = "default_true")]
         outer_hdr_creation: bool,
         qos: Option<QosParams>,
@@ -110,6 +146,10 @@ pub enum ControlCommand {
         mbr_dl_mbps: u64,
         #[serde(default = "default_burst_bytes")]
         burst_bytes: u64,
+        #[serde(default)]
+        gate_ul: GateStatus,
+        #[serde(default)]
+        gate_dl: GateStatus,
     },
 
     DeleteUplink {
@@ -130,7 +170,8 @@ struct ControlResponse {
 pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Result<()> {
 
     match cmd {
-        ControlCommand::AddUplink { teid, far_id, far_action, outer_hdr_removed, qos } => {
+        ControlCommand::AddUplink { teid, far_id, far_action, outer_hdr_removed, network_instance, qos } => {
+            let ni_ifindex = resolve_network_instance(state, network_instance.as_deref(), state.default_ul_ni)?;
             let qer_id;
             match qos {
                 Some(q) => {
@@ -160,7 +201,8 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                             anyhow::bail!("burst_bytes deve essere >= 1500")
                         }
                         state.qer_state_map.lock().unwrap().insert(q.qer_id, zero_qer_state(state.num_cpus)?, 0)?;
-                        state.qer_map.lock().unwrap().insert(q.qer_id, Qer {qfi: q.qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, _pad: [0; 4],
+                        state.qer_map.lock().unwrap().insert(q.qer_id, Qer {qfi: q.qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, 
+                                                                                        gate_ul: gate_status_to_u8(q.gate_status), gate_dl: GATE_OPEN, _pad: [0; 2],
                                                                                         cir_ul: make_bucket(q.gbr_mbps, q.burst_bytes, state.cpu_div),
                                                                                         pir_ul: make_bucket(q.mbr_mbps, q.burst_bytes, state.cpu_div),
                                                                                         cir_dl: make_bucket(0, q.burst_bytes, state.cpu_div),
@@ -176,12 +218,14 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
 
             state.far_map.lock().unwrap().insert(far_id, Far { action: far_action_to_u8(&far_action),
                                                                         outer_hdr_creation: 0,
+                                                                        network_instance: ni_ifindex,
                                                                         _pad: [0; 2],
                                                                         peer_ip: 0, peer_teid: 0, local_ip: 0}, 0)?;
             state.ul_pdr_map.lock().unwrap().insert(teid, Pdr{ far_id: far_id, qer_id: qer_id, 
                                                                         outer_hdr_removed: outer_hdr_removed.into(), _pad: [0; 3]}, 0)?;
         }
-        ControlCommand::AddDownlink { ue_ip, far_id, far_action, peer_ip, peer_teid, local_ip, outer_hdr_creation, qos } => {
+        ControlCommand::AddDownlink { ue_ip, far_id, far_action, peer_ip, peer_teid, local_ip, network_instance, outer_hdr_creation, qos } => {
+            let ni_ifindex = resolve_network_instance(state, network_instance.as_deref(), state.default_dl_ni)?;
             let qer_id;
             match qos {
                 Some(q) => {
@@ -211,7 +255,8 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                             anyhow::bail!("burst-bytes deve essere >= 1500")
                         }
                         state.qer_state_map.lock().unwrap().insert(q.qer_id, zero_qer_state(state.num_cpus)?, 0)?;
-                        state.qer_map.lock().unwrap().insert(q.qer_id, Qer {qfi: q.qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, _pad: [0;4],
+                        state.qer_map.lock().unwrap().insert(q.qer_id, Qer {qfi: q.qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, 
+                                                                                        gate_ul: GATE_OPEN, gate_dl: gate_status_to_u8(q.gate_status), _pad: [0;2],
                                                                                         cir_ul: make_bucket(0, q.burst_bytes, state.cpu_div),
                                                                                         pir_ul: make_bucket(0, q.burst_bytes, state.cpu_div),
                                                                                         cir_dl: make_bucket(q.gbr_mbps, q.burst_bytes, state.cpu_div),
@@ -227,6 +272,7 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
 
             state.far_map.lock().unwrap().insert(far_id, Far { action: far_action_to_u8(&far_action),
                                                                         outer_hdr_creation: outer_hdr_creation.into(),
+                                                                        network_instance: ni_ifindex,
                                                                         _pad: [0; 2],
                                                                         peer_ip: peer_ip.to_bits(), 
                                                                         peer_teid: peer_teid, local_ip: local_ip.to_bits()}, 0)?;
@@ -234,7 +280,7 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                                                                         outer_hdr_removed: 0, _pad: [0; 3]}, 0)?;
             
         }
-        ControlCommand::UpdateQer { five_qi, qer_id, qfi, gbr_ul_mbps, mbr_ul_mbps, gbr_dl_mbps, mbr_dl_mbps, burst_bytes } => {
+        ControlCommand::UpdateQer { five_qi, qer_id, qfi, gbr_ul_mbps, mbr_ul_mbps, gbr_dl_mbps, mbr_dl_mbps, burst_bytes , gate_dl, gate_ul} => {
             if qfi > 63 {
                 anyhow::bail!("QFI non valido (deve essere <= 63)")
             }
@@ -263,7 +309,8 @@ pub fn apply_command (state: &ControlState, cmd: ControlCommand) -> anyhow::Resu
                 if state.qer_state_map.lock().unwrap().get(&qer_id, 0).is_err() {
                     state.qer_state_map.lock().unwrap().insert(qer_id, zero_qer_state(state.num_cpus)?, 0)?;
                 } 
-                state.qer_map.lock().unwrap().insert(qer_id, Qer {qfi: qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, _pad: [0;4],
+                state.qer_map.lock().unwrap().insert(qer_id, Qer {qfi: qfi, five_qi: five_qi, dscp_green: dscp_green, dscp_yellow: dscp_yellow, 
+                                                                            gate_ul: gate_status_to_u8(gate_ul), gate_dl: gate_status_to_u8(gate_dl), _pad: [0;2],
                                                                             cir_ul: make_bucket(gbr_ul_mbps, burst_bytes, state.cpu_div),
                                                                             pir_ul: make_bucket(mbr_ul_mbps, burst_bytes, state.cpu_div),
                                                                             cir_dl: make_bucket(gbr_dl_mbps, burst_bytes, state.cpu_div),

@@ -7,15 +7,16 @@ use log::{warn};
 use tokio::{net::UdpSocket, signal, sync::mpsc, time::Instant};
 use aya::maps::{RingBuf, HashMap, PerCpuArray};
 use upf_simply_common::{
-    CNT_DECAP, CNT_DROP_FAR, CNT_DROP_QOS, CNT_ENCAP, CNT_ERR, CNT_ERR_INNER_IPV4, CNT_FORWARD, CNT_NO_FAR, CNT_NO_PDR, CNT_NO_QER, CNT_NO_QFI, CNT_NON_QOS, Far, GtpPair, IFACE_ROLE_DN, IFACE_ROLE_RAN, NO_QFI, Pdr, Qer, QerState,
+    CNT_DECAP, CNT_DROP_FAR, CNT_DROP_GATE, CNT_DROP_QOS, CNT_ENCAP, CNT_ERR, CNT_ERR_INNER_IPV4, CNT_FORWARD, CNT_NO_FAR, CNT_NO_PDR, CNT_NO_QER, CNT_NO_QFI, CNT_NON_QOS, Far, GtpPair, IFACE_ROLE_DN, IFACE_ROLE_RAN, NO_QFI, Pdr, Qer, QerState,
 };
 use std::{net::Ipv4Addr, time::Duration};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::collections::HashMap as StdHashMap;
 
 mod control;
-use crate::control::{ControlState, FarAction::{Drop, Forward}, apply_command, run_control_plane};
+use crate::control::{ControlState, FarAction::{Drop, Forward}, GateStatus::Open, apply_command, run_control_plane};
 
 
 #[derive(Debug, Parser)]
@@ -98,37 +99,37 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
         },
         
         // QoS Shaper
-        // Classe Padre limitata alla banda fisica 
-        format!("tc class add dev {} parent 1: classid 1:1 htb rate {} ceil {} burst 15000b cburst 15000b", iface, link_rate_str, link_rate_str),
+        // Classe Padre limitata alla banda fisica
+        format!("tc class add dev {} parent 1: classid 1:1 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, link_rate_str, link_rate_str),
 
         // Classe 1 (Padre) - Real Time / Signaling (1:10)
-        format!("tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b", iface, rt_sig_str, rt_sig_str),
+        format!("tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, rt_sig_str, rt_sig_str),
         // Coda Real Time (EF) (1:11)
-        format!("tc class add dev {} parent 1:10 classid 1:11 htb rate {} ceil {} burst 15000b cburst 15000b prio 0", iface, ef_rate_str, ef_rate_str),
-        // Coda Signaling (CS5)) (1:12)
-        format!("tc class add dev {} parent 1:10 classid 1:12 htb rate {} ceil {} burst 15000b cburst 15000b prio 1", iface, sig_rate_str, sig_rate_str),
+        format!("tc class add dev {} parent 1:10 classid 1:11 htb rate {} ceil {} burst 15000b cburst 15000b prio 0 quantum 1514", iface, ef_rate_str, ef_rate_str),
+        // Coda Signaling (CS5) (1:12)
+        format!("tc class add dev {} parent 1:10 classid 1:12 htb rate {} ceil {} burst 15000b cburst 15000b prio 1 quantum 1514", iface, sig_rate_str, sig_rate_str),
 
-        // Classe 2 - Conversation / MC video (1:20)
-        format!("tc class add dev {} parent 1:1 classid 1:20 htb rate {} ceil {} burst 15000b cburst 15000b", iface, mbr_str, mbr_str),
-        // Coda Verde (1:21)
-        format!("tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 2", iface, gbr_str, mbr_str),
-        // Coda Gialla (1:22)
-        format!("tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 3", iface, excess_str, mbr_str),
+        // Classe 2 - Conversational / MC Video (1:20)
+        format!("tc class add dev {} parent 1:1 classid 1:20 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, mbr_str, mbr_str),
+        // Coda Verde AF41 (1:21)
+        format!("tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 2 quantum 1514", iface, gbr_str, mbr_str),
+        // Coda Gialla AF43 (1:22)
+        format!("tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 3 quantum 1514", iface, excess_str, mbr_str),
 
-        // Classe 3 - Bufferd Video / MC data (1:30)
-        format!("tc class add dev {} parent 1:1 classid 1:30 htb rate {} ceil {} burst 15000b cburst 15000b", iface, mbr_str, mbr_str),
-        // Coda Verde (1:31)
-        format!("tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 4", iface, gbr_str, mbr_str),
-        // Coda Gialla (1:32)
-        format!("tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 5", iface, excess_str, mbr_str),
+        // Classe 3 - Buffered Video / MC Data (1:30)
+        format!("tc class add dev {} parent 1:1 classid 1:30 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, mbr_str, mbr_str),
+        // Coda Verde AF31 (1:31)
+        format!("tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 4 quantum 1514", iface, gbr_str, mbr_str),
+        // Coda Gialla AF33 (1:32)
+        format!("tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 5 quantum 1514", iface, excess_str, mbr_str),
 
         // Non-QoS Shaper
         // Classe 4 - Non-GBR / Best Effort (1:40)
-        format!("tc class add dev {} parent 1: classid 1:40 htb rate {} ceil {} burst 15000b cburst 15000b", iface, non_gbr_str, non_gbr_str),
-        // Coda Verde (1:41)
-        format!("tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 6", iface,non_qos_excess_str, non_gbr_str),
-        // Coda Gialla (1:42)
-        format!("tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 7", iface, non_qos_excess_str, non_gbr_str),
+        format!("tc class add dev {} parent 1: classid 1:40 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, non_gbr_str, non_gbr_str),
+        // Coda Interactive AF11 (1:41)
+        format!("tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 6 quantum 1514", iface, non_qos_excess_str, non_gbr_str),
+        // Coda Best Effort CS0 (1:42)
+        format!("tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 7 quantum 1514", iface, non_qos_excess_str, non_gbr_str),
         
         // Classi foglia fq_codel per assicurare che il traffico consentito venga consegnato con la massima equità e la minima latenza possibile.
         format!("tc qdisc add dev {} parent 1:11 handle 11: pfifo limit 32", iface),
@@ -239,12 +240,28 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let ifindex_ran = get_ifindex(&iface_ran)?;
+    let ifindex_dn = get_ifindex(&iface_dn)?;
+    anyhow::ensure!(
+        ifindex_ran != ifindex_dn,
+        "iface-n3 e iface-n6 devono essere due interfacce diverse"
+    );
+
     let qer_state_map: Arc<Mutex<PerCpuHashMap<_, u32, QerState>>> =
         Arc::new(Mutex::new(PerCpuHashMap::try_from(ebpf.take_map("QER_STATE_MAP").unwrap())?));
     let qer_map: Arc<Mutex<HashMap<_, u32, Qer>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("QER_MAP").unwrap())?));
     let far_map: Arc<Mutex<HashMap<_, u32, Far>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("FAR_MAP").unwrap())?));
     let ul_pdr_map: Arc<Mutex<HashMap<_, u32, Pdr>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("UL_PDR_MAP").unwrap())?));
     let dl_pdr_map: Arc<Mutex<HashMap<_, u32, Pdr>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("DL_PDR_MAP").unwrap())?));
+
+    let mut ni_map = StdHashMap::new();
+    // Alias simbolici 3GPP/DNN mappati sugli ifindex reali
+    ni_map.insert(iface_dn.clone(), ifindex_dn);
+    ni_map.insert("n6".to_string(), ifindex_dn);
+    ni_map.insert("internet".to_string(), ifindex_dn);
+    ni_map.insert(iface_ran.clone(), ifindex_ran);
+    ni_map.insert("n3".to_string(), ifindex_ran);
+    ni_map.insert("ran".to_string(), ifindex_ran);
     
     let num_cpus = nr_cpus().expect("Impossibile determinare il numero di CPU") as u64; // Calcola quante code hardware/CPU stanno elaborando il traffico
     let cpu_div = 1;
@@ -254,23 +271,26 @@ async fn main() -> anyhow::Result<()> {
         far_map,
         qer_map,
         qer_state_map,
+        network_instances: Arc::new(ni_map),
+        default_ul_ni: ifindex_dn,
+        default_dl_ni: ifindex_ran,
         num_cpus,
         cpu_div,
 
     };
     
     // REGOLE UPLINK
-    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 9999, far_id: 1, far_action: Forward, outer_hdr_removed: true,
+    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 9999, far_id: 1, far_action: Forward, outer_hdr_removed: true, network_instance: Some("n6".to_string()),
                                                                             qos: Some(control::QosParams {
-                                                                                five_qi: Some(2), qer_id: 1, qfi: 5, gbr_mbps: gbr_ul, mbr_mbps: mbr_ul, burst_bytes: 15_000 }) })?;
-    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 8888, far_id: 2, far_action: Drop, outer_hdr_removed: true,
+                                                                                five_qi: Some(2), qer_id: 1, qfi: 5, gbr_mbps: gbr_ul, mbr_mbps: mbr_ul, burst_bytes: 15_000, gate_status: Open }) })?;
+    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 8888, far_id: 2, far_action: Drop, outer_hdr_removed: true, network_instance: Some("n6".to_string()),
                                                                             qos: None })?;
     // REGOLA IN DOWNLINK
     apply_command(&list_maps, control::ControlCommand::AddDownlink { ue_ip: Ipv4Addr::new(10, 60, 0, 1), far_id: 3, far_action: Forward,
                                                                                 peer_ip: Ipv4Addr::new(10, 0, 3, 2), peer_teid: 7001,
-                                                                                local_ip: Ipv4Addr::new(10, 0, 3, 1), outer_hdr_creation: true, 
+                                                                                local_ip: Ipv4Addr::new(10, 0, 3, 1), outer_hdr_creation: true, network_instance: Some("n3".to_string()),
                                                                                 qos: Some(control::QosParams { 
-                                                                                    five_qi: Some(2), qer_id: 2, qfi: 5, gbr_mbps: gbr_dl, mbr_mbps: mbr_dl, burst_bytes: 15_000 }) })?;
+                                                                                    five_qi: Some(2), qer_id: 2, qfi: 5, gbr_mbps: gbr_dl, mbr_mbps: mbr_dl, burst_bytes: 15_000, gate_status: Open }) })?;
 
     let socket = UdpSocket::bind(cp_addr).await?;
     let list_map_cp = list_maps.clone();
@@ -278,13 +298,7 @@ async fn main() -> anyhow::Result<()> {
         run_control_plane(socket, list_map_cp).await
     });
 
-    let ifindex_ran = get_ifindex(&iface_ran)?;
-    let ifindex_dn = get_ifindex(&iface_dn)?;
-    anyhow::ensure!(
-        ifindex_ran != ifindex_dn,
-        "iface-n3 e iface-n6 devono essere due interfacce diverse"
-    );
-
+    
     let mut iface_role_map: HashMap<_, u32, u8> = HashMap::try_from(
         ebpf.map_mut("IFACE_ROLE_MAP")
             .context("mappa IFACE_ROLE_MAP non trovata")?,
@@ -381,6 +395,7 @@ fn print_counters(
         (CNT_NON_QOS, "pkts Non-QoS"),
         (CNT_DROP_FAR, "drop (FAR)"),
         (CNT_DROP_QOS, "drop (QoS)"),
+        (CNT_DROP_GATE, "drop (Gate)"),
         (CNT_NO_PDR, "nessun PDR"),
         (CNT_NO_FAR, "nessun FAR"),
         (CNT_NO_QER, "nessuna QER"),
