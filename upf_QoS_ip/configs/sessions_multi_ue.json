@@ -1,0 +1,43 @@
+[
+  {
+    "cmd": "add_uplink",
+    "teid": 9999,
+    "far_id": 1,
+    "network_instance": "n6",
+    "qos": { "five_qi": 2, "qer_id": 1, "qfi": 5, "gbr_mbps": 10, "mbr_mbps": 20 }
+  },
+  {
+    "cmd": "add_downlink",
+    "ue_ip": "10.60.0.1",
+    "far_id": 2,
+    "peer_ip": "10.0.3.2",
+    "peer_teid": 7001,
+    "local_ip": "10.0.3.1",
+    "network_instance": "n3",
+    "qos": { "five_qi": 2, "qer_id": 2, "qfi": 5, "gbr_mbps": 10, "mbr_mbps": 20 }
+  },
+  {
+    "cmd": "add_uplink",
+    "teid": 10000,
+    "far_id": 3,
+    "network_instance": "n6",
+    "qos": { "five_qi": 2, "qer_id": 3, "qfi": 6, "gbr_mbps": 2, "mbr_mbps": 5 }
+  },
+  {
+    "cmd": "add_downlink",
+    "ue_ip": "10.60.0.2",
+    "far_id": 4,
+    "peer_ip": "10.0.3.2",
+    "peer_teid": 7002,
+    "local_ip": "10.0.3.1",
+    "network_instance": "n3",
+    "qos": { "five_qi": 2, "qer_id": 4, "qfi": 6, "gbr_mbps": 2, "mbr_mbps": 5 }
+  },
+  {
+    "cmd": "add_uplink",
+    "teid": 10001,
+    "far_id": 5,
+    "network_instance": "n6",
+    "qos": { "five_qi": 82, "qer_id": 5, "qfi": 10, "gbr_mbps": 5, "mbr_mbps": 5 }
+  }
+]

@@ -9,45 +9,48 @@ use aya::maps::{RingBuf, HashMap, PerCpuArray};
 use upf_simply_common::{
     CNT_DECAP, CNT_DROP_FAR, CNT_DROP_GATE, CNT_DROP_QOS, CNT_ENCAP, CNT_ERR, CNT_ERR_INNER_IPV4, CNT_FORWARD, CNT_NO_FAR, CNT_NO_PDR, CNT_NO_QER, CNT_NO_QFI, CNT_NON_QOS, Far, GtpPair, IFACE_ROLE_DN, IFACE_ROLE_RAN, NO_QFI, Pdr, Qer, QerState,
 };
-use std::{net::Ipv4Addr, time::Duration};
+use std::{time::Duration};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::collections::HashMap as StdHashMap;
-
+use std::path::{Path, PathBuf};
 mod control;
-use crate::control::{ControlState, FarAction::{Drop, Forward}, GateStatus::Open, apply_command, run_control_plane};
-
+use crate::control::{ControlCommand, ControlState, apply_command, run_control_plane};
 
 #[derive(Debug, Parser)]
 struct Opt {
-    #[clap(long, default_value = "eth0")]
+    #[clap(long, default_value = "veth-n3")]
     iface_ran: String,
-    #[clap(long)]
+    #[clap(long, default_value = "veth-n6")]
     iface_dn: String,
-    #[clap(long)]
-    mbr_dl: u64,
-    #[clap(long)]
-    gbr_dl: u64,
-    #[clap(long)]
-    mbr_ul: u64,
-    #[clap(long)]
-    gbr_ul: u64,
-    #[clap(long, default_value_t = 10)]
-    non_qos_rate: u64,
-    #[clap(long, default_value_t = 14)]
-    strip_bytes_ul: u32,
-    #[clap(long, default_value_t = 58)]
-    strip_bytes_dl: u32,   // byte da non contare nell'HTB: 14 in UL, 58 in DL
-    #[clap(short, long, default_value = "127.0.0.1:8805")]
+    #[clap(long, default_value = "127.0.0.1:8805")]
     cp_addr: String,
+    /// File JSON con array di ControlCommand (profili UE iniziali).
+    /// Se omesso, la UPF avvia a mappe vuote in ascolto su cp_addr.
+    #[clap(long)]
+    config: Option<PathBuf>,
+    // --- Budget di interfaccia e classi aggregate DiffServ (Mbps) ---
     #[clap(long, default_value_t = 100)]
     link_rate: u64,
     #[clap(long, default_value_t = 20)]
     ef_rate: u64,
     #[clap(long, default_value_t = 5)]
     sig_rate: u64,
-
+    #[clap(long, default_value_t = 30)]
+    af4_rate: u64,
+    #[clap(long, default_value_t = 15)]
+    af4_gbr: u64,
+    #[clap(long, default_value_t = 30)]
+    af3_rate: u64,
+    #[clap(long, default_value_t = 15)]
+    af3_gbr: u64,
+    #[clap(long, default_value_t = 10)]
+    non_qos_rate: u64,
+    #[clap(long, default_value_t = 14)]
+    strip_ul: u32,
+    #[clap(long, default_value_t = 58)]
+    strip_dl: u32,
 }
 
 fn get_ifindex(iface: &str) -> anyhow::Result<u32> {
@@ -59,79 +62,141 @@ fn get_ifindex(iface: &str) -> anyhow::Result<u32> {
         .with_context(|| format!("ifindex non valido per '{iface}': {raw:?}"))
 }
 
+struct TcClassRates {
+    link_rate: u64,
+    ef_rate: u64,
+    sig_rate: u64,
+    af4_rate: u64,
+    af4_gbr: u64,
+    af3_rate: u64,
+    af3_gbr: u64,
+    non_qos_rate: u64,
+}
+
 // funzione che invoca i comandi TC
-fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate: u64, ef_rate: u64, strip_bytes: u32, sig_rate: u64) -> anyhow::Result<()> {
-    let mbr_bps = mbr * 1_000_000;
-    let gbr_bps = gbr * 1_000_000;
-    let non_qos_rate_bps = non_qos_rate * 1_000_000;
-    let link_rate_bps = link_rate * 1_000_000;
-    let ef_rate_bps = ef_rate * 1_000_000;
-    let sig_rate_bps = sig_rate * 1_000_000;
-    let rt_sig_bps = (sig_rate + ef_rate) * 1_000_000;
-    println!("Configurazione Traffic Control (HTB Shaper) su {} (MBR: {} Mbps, GBR: {} Mbps, Non-GBR: {} Mbps)...", iface, mbr, gbr, non_qos_rate);
+fn setup_tc_shaper(iface: &str, rates: &TcClassRates, strip_bytes: u32) -> anyhow::Result<()> {
+    let link_rate_bps = rates.link_rate * 1_000_000;
+    let ef_rate_bps = rates.ef_rate * 1_000_000;
+    let sig_rate_bps = rates.sig_rate * 1_000_000;
+    let rt_sig_bps = (rates.ef_rate + rates.sig_rate) * 1_000_000;
+    let af4_rate_bps = rates.af4_rate * 1_000_000;
+    let af4_gbr_bps = rates.af4_gbr * 1_000_000;
+    let af3_rate_bps = rates.af3_rate * 1_000_000;
+    let af3_gbr_bps = rates.af3_gbr * 1_000_000;
+    let non_qos_rate_bps = rates.non_qos_rate * 1_000_000;
+
+    println!(
+        "Configurazione Traffic Control (HTB Shaper) su {} (Link: {} Mbps, EF: {}, CS5: {}, AF4: {}/{}, AF3: {}/{}, Non-QoS: {} Mbps)...",
+        iface,
+        rates.link_rate,
+        rates.ef_rate,
+        rates.sig_rate,
+        rates.af4_gbr,
+        rates.af4_rate,
+        rates.af3_gbr,
+        rates.af3_rate,
+        rates.non_qos_rate
+    );
 
     // Formattazione per tc (es. "100000000bit")
-    let mbr_str = format!("{}bit", mbr_bps);
-    let gbr_str = format!("{}bit", gbr_bps);
-    let non_gbr_str = format!("{}bit", non_qos_rate_bps);
     let link_rate_str = format!("{}bit", link_rate_bps);
     let ef_rate_str = format!("{}bit", ef_rate_bps);
     let sig_rate_str = format!("{}bit", sig_rate_bps);
     let rt_sig_str = format!("{}bit", rt_sig_bps);
-    
-    // Assegniamo una rate minima di sussistenza alla coda Gialla QoS (es. 1% dell'MBR) 
-    // per rispettare i vincoli di HTB senza rubare banda al GBR.
-    let base_yellow_rate = std::cmp::max(mbr_bps / 100, 1000);
-    let excess_str = format!("{}bit", base_yellow_rate);
+    let af4_rate_str = format!("{}bit", af4_rate_bps);
+    let af4_gbr_str = format!("{}bit", af4_gbr_bps);
+    let af3_rate_str = format!("{}bit", af3_rate_bps);
+    let af3_gbr_str = format!("{}bit", af3_gbr_bps);
+    let non_gbr_str = format!("{}bit", non_qos_rate_bps);
 
-    // Assegniamo una rate minima di sussistenza alla coda Gialla Non-qos (es. 1% dell'MBR del Non-QoS) 
-    // per rispettare i vincoli di HTB senza rubare banda al GBR.
-    let non_qos_base_yellow_rate = std::cmp::max(non_qos_rate_bps / 100, 1000);
-    let non_qos_excess_str = format!("{}bit", non_qos_base_yellow_rate);
+    // Rate minima di sussistenza (1% del budget di classe, minimo 1 kbit)
+    // per le code Gialle AF43/AF33 e per le foglie Non-QoS.
+    let af4_excess_str = format!("{}bit", std::cmp::max(af4_rate_bps / 100, 1000));
+    let af3_excess_str = format!("{}bit", std::cmp::max(af3_rate_bps / 100, 1000));
+    let non_qos_excess_str = format!("{}bit", std::cmp::max(non_qos_rate_bps / 100, 1000));
 
     let commands = [
         format!("tc qdisc del dev {} root", iface),
         if strip_bytes > 0 {
-            format!("tc qdisc add dev {} root handle 1: stab overhead -{} linklayer ethernet htb default 42",
-            iface, strip_bytes)
+            format!(
+                "tc qdisc add dev {} root handle 1: stab overhead -{} linklayer ethernet htb default 42",
+                iface, strip_bytes
+            )
         } else {
             format!("tc qdisc add dev {} root handle 1: htb default 42", iface)
         },
-        
-        // QoS Shaper
-        // Classe Padre limitata alla banda fisica
-        format!("tc class add dev {} parent 1: classid 1:1 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, link_rate_str, link_rate_str),
+
+        // QoS Shaper — Classe Padre limitata alla banda fisica del link
+        format!(
+            "tc class add dev {} parent 1: classid 1:1 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514",
+            iface, link_rate_str, link_rate_str
+        ),
 
         // Classe 1 (Padre) - Real Time / Signaling (1:10)
-        format!("tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, rt_sig_str, rt_sig_str),
+        format!(
+            "tc class add dev {} parent 1:1 classid 1:10 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514",
+            iface, rt_sig_str, rt_sig_str
+        ),
         // Coda Real Time (EF) (1:11)
-        format!("tc class add dev {} parent 1:10 classid 1:11 htb rate {} ceil {} burst 15000b cburst 15000b prio 0 quantum 1514", iface, ef_rate_str, ef_rate_str),
+        format!(
+            "tc class add dev {} parent 1:10 classid 1:11 htb rate {} ceil {} burst 15000b cburst 15000b prio 0 quantum 1514",
+            iface, ef_rate_str, ef_rate_str
+        ),
         // Coda Signaling (CS5) (1:12)
-        format!("tc class add dev {} parent 1:10 classid 1:12 htb rate {} ceil {} burst 15000b cburst 15000b prio 1 quantum 1514", iface, sig_rate_str, sig_rate_str),
+        format!(
+            "tc class add dev {} parent 1:10 classid 1:12 htb rate {} ceil {} burst 15000b cburst 15000b prio 1 quantum 1514",
+            iface, sig_rate_str, sig_rate_str
+        ),
 
-        // Classe 2 - Conversational / MC Video (1:20)
-        format!("tc class add dev {} parent 1:1 classid 1:20 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, mbr_str, mbr_str),
+        // Classe 2 - Conversational / MC Video (1:20) — Budget aggregato AF4x
+        format!(
+            "tc class add dev {} parent 1:1 classid 1:20 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514",
+            iface, af4_rate_str, af4_rate_str
+        ),
         // Coda Verde AF41 (1:21)
-        format!("tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 2 quantum 1514", iface, gbr_str, mbr_str),
+        format!(
+            "tc class add dev {} parent 1:20 classid 1:21 htb rate {} ceil {} burst 15000b cburst 15000b prio 2 quantum 1514",
+            iface, af4_gbr_str, af4_rate_str
+        ),
         // Coda Gialla AF43 (1:22)
-        format!("tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 3 quantum 1514", iface, excess_str, mbr_str),
+        format!(
+            "tc class add dev {} parent 1:20 classid 1:22 htb rate {} ceil {} burst 15000b cburst 15000b prio 3 quantum 1514",
+            iface, af4_excess_str, af4_rate_str
+        ),
 
-        // Classe 3 - Buffered Video / MC Data (1:30)
-        format!("tc class add dev {} parent 1:1 classid 1:30 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, mbr_str, mbr_str),
+        // Classe 3 - Buffered Video / MC Data (1:30) — Budget aggregato AF3x
+        format!(
+            "tc class add dev {} parent 1:1 classid 1:30 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514",
+            iface, af3_rate_str, af3_rate_str
+        ),
         // Coda Verde AF31 (1:31)
-        format!("tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 4 quantum 1514", iface, gbr_str, mbr_str),
+        format!(
+            "tc class add dev {} parent 1:30 classid 1:31 htb rate {} ceil {} burst 15000b cburst 15000b prio 4 quantum 1514",
+            iface, af3_gbr_str, af3_rate_str
+        ),
         // Coda Gialla AF33 (1:32)
-        format!("tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 5 quantum 1514", iface, excess_str, mbr_str),
+        format!(
+            "tc class add dev {} parent 1:30 classid 1:32 htb rate {} ceil {} burst 15000b cburst 15000b prio 5 quantum 1514",
+            iface, af3_excess_str, af3_rate_str
+        ),
 
-        // Non-QoS Shaper
-        // Classe 4 - Non-GBR / Best Effort (1:40)
-        format!("tc class add dev {} parent 1: classid 1:40 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514", iface, non_gbr_str, non_gbr_str),
+        // Non-QoS Shaper — Classe 4: Non-GBR / Best Effort (1:40)
+        format!(
+            "tc class add dev {} parent 1: classid 1:40 htb rate {} ceil {} burst 15000b cburst 15000b quantum 1514",
+            iface, non_gbr_str, non_gbr_str
+        ),
         // Coda Interactive AF11 (1:41)
-        format!("tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 6 quantum 1514", iface, non_qos_excess_str, non_gbr_str),
+        format!(
+            "tc class add dev {} parent 1:40 classid 1:41 htb rate {} ceil {} burst 15000b cburst 15000b prio 6 quantum 1514",
+            iface, non_qos_excess_str, non_gbr_str
+        ),
         // Coda Best Effort CS0 (1:42)
-        format!("tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 7 quantum 1514", iface, non_qos_excess_str, non_gbr_str),
-        
-        // Classi foglia fq_codel per assicurare che il traffico consentito venga consegnato con la massima equità e la minima latenza possibile.
+        format!(
+            "tc class add dev {} parent 1:40 classid 1:42 htb rate {} ceil {} burst 15000b cburst 15000b prio 7 quantum 1514",
+            iface, non_qos_excess_str, non_gbr_str
+        ),
+
+        // Qdisc foglia: pfifo su EF/CS5, fq_codel sulle classi elastiche e video
         format!("tc qdisc add dev {} parent 1:11 handle 11: pfifo limit 32", iface),
         format!("tc qdisc add dev {} parent 1:12 handle 12: pfifo limit 64", iface),
         format!("tc qdisc add dev {} parent 1:21 handle 21: fq_codel", iface),
@@ -140,10 +205,8 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
         format!("tc qdisc add dev {} parent 1:32 handle 32: fq_codel", iface),
         format!("tc qdisc add dev {} parent 1:41 handle 41: fq_codel", iface),
         format!("tc qdisc add dev {} parent 1:42 handle 42: fq_codel limit 200", iface),
-        // Sotto-code FIFO rigidissime per forzare il Tail Drop
-        // format!("tc qdisc add dev {} parent 1:10 handle 10: pfifo limit 100", iface),
-        // format!("tc qdisc add dev {} parent 1:20 handle 20: pfifo limit 100", iface),
 
+        // Filtri DiffServ (maschera 0xfc per preservare i 2 bit ECN)
         format!("tc filter add dev {} protocol ip parent 1:0 prio 1 u32 match ip tos 0xB8 0xfc flowid 1:11", iface),
         format!("tc filter add dev {} protocol ip parent 1:0 prio 2 u32 match ip tos 0xA0 0xfc flowid 1:12", iface),
         format!("tc filter add dev {} protocol ip parent 1:0 prio 3 u32 match ip tos 0x88 0xfc flowid 1:21", iface),
@@ -155,14 +218,9 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
     ];
 
     for cmd_str in commands.iter() {
-        // Separa il comando base dagli argomenti
         let parts: Vec<&str> = cmd_str.split_whitespace().collect();
-        let status = Command::new(parts[0])
-            .args(&parts[1..])
-            .status();
-        
-        // Ignoriamo intenzionalmente l'errore del primo comando (pulizia) 
-        // nel caso la qdisc non esista ancora.
+        let status = Command::new(parts[0]).args(&parts[1..]).status();
+
         if let Ok(st) = status {
             if !st.success() && !cmd_str.contains("del dev") {
                 eprintln!("Attenzione: Comando TC fallito: {}", cmd_str);
@@ -176,6 +234,20 @@ fn setup_tc_shaper(iface: &str, mbr: u64, gbr: u64, non_qos_rate: u64, link_rate
     Ok(())
 }
 
+fn load_sessions_from_file(state: &ControlState, path: &Path) -> anyhow::Result<usize> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("impossibile leggere il file sessioni {:?}", path))?;
+    let commands: Vec<ControlCommand> = serde_json::from_str(&raw)
+        .with_context(|| format!("JSON non valido in {:?}", path))?;
+
+    let count = commands.len();
+    for (idx, cmd) in commands.into_iter().enumerate() {
+        apply_command(state, cmd)
+            .with_context(|| format!("errore nella regola #{} di {:?}", idx + 1, path))?;
+    }
+    Ok(count)
+}
+
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -183,17 +255,28 @@ async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     let Opt { iface_ran,
             iface_dn ,
-            mbr_dl ,
-            gbr_dl,
-            mbr_ul,
-            gbr_ul,
-            non_qos_rate,
-            strip_bytes_dl,
-            strip_bytes_ul,
+            config,
             cp_addr,
             link_rate,
             ef_rate,
-            sig_rate} = opt;
+            af4_rate,
+            sig_rate,
+            af4_gbr,
+            af3_rate,
+            af3_gbr,
+            non_qos_rate,
+            strip_ul,
+            strip_dl,} = opt;
+
+    anyhow::ensure!(ef_rate > 0 && sig_rate > 0, "ef-rate e sig-rate devono essere > 0");
+    anyhow::ensure!(af4_gbr > 0 && af4_gbr <= af4_rate, "af4-gbr deve essere in 1..=af4-rate");
+    anyhow::ensure!(af3_gbr > 0 && af3_gbr <= af3_rate, "af3-gbr deve essere in 1..=af3-rate");
+    anyhow::ensure!(non_qos_rate > 0, "non-qos-rate deve essere > 0");
+    anyhow::ensure!(
+        ef_rate + sig_rate + af4_rate + af3_rate <= link_rate,
+        "somma dei budget QoS (ef + sig + af4 + af3) supera link-rate"
+);
+
     env_logger::init();
     
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
@@ -247,8 +330,7 @@ async fn main() -> anyhow::Result<()> {
         "iface-n3 e iface-n6 devono essere due interfacce diverse"
     );
 
-    let qer_state_map: Arc<Mutex<PerCpuHashMap<_, u32, QerState>>> =
-        Arc::new(Mutex::new(PerCpuHashMap::try_from(ebpf.take_map("QER_STATE_MAP").unwrap())?));
+    let qer_state_map: Arc<Mutex<PerCpuHashMap<_, u32, QerState>>> = Arc::new(Mutex::new(PerCpuHashMap::try_from(ebpf.take_map("QER_STATE_MAP").unwrap())?));
     let qer_map: Arc<Mutex<HashMap<_, u32, Qer>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("QER_MAP").unwrap())?));
     let far_map: Arc<Mutex<HashMap<_, u32, Far>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("FAR_MAP").unwrap())?));
     let ul_pdr_map: Arc<Mutex<HashMap<_, u32, Pdr>>> = Arc::new(Mutex::new(HashMap::try_from(ebpf.take_map("UL_PDR_MAP").unwrap())?));
@@ -278,19 +360,13 @@ async fn main() -> anyhow::Result<()> {
         cpu_div,
 
     };
-    
-    // REGOLE UPLINK
-    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 9999, far_id: 1, far_action: Forward, outer_hdr_removed: true, network_instance: Some("n6".to_string()),
-                                                                            qos: Some(control::QosParams {
-                                                                                five_qi: Some(2), qer_id: 1, qfi: 5, gbr_mbps: gbr_ul, mbr_mbps: mbr_ul, burst_bytes: 15_000, gate_status: Open }) })?;
-    apply_command(&list_maps, control::ControlCommand::AddUplink { teid: 8888, far_id: 2, far_action: Drop, outer_hdr_removed: true, network_instance: Some("n6".to_string()),
-                                                                            qos: None })?;
-    // REGOLA IN DOWNLINK
-    apply_command(&list_maps, control::ControlCommand::AddDownlink { ue_ip: Ipv4Addr::new(10, 60, 0, 1), far_id: 3, far_action: Forward,
-                                                                                peer_ip: Ipv4Addr::new(10, 0, 3, 2), peer_teid: 7001,
-                                                                                local_ip: Ipv4Addr::new(10, 0, 3, 1), outer_hdr_creation: true, network_instance: Some("n3".to_string()),
-                                                                                qos: Some(control::QosParams { 
-                                                                                    five_qi: Some(2), qer_id: 2, qfi: 5, gbr_mbps: gbr_dl, mbr_mbps: mbr_dl, burst_bytes: 15_000, gate_status: Open }) })?;
+    // CARICAMENTO REGOLE PDR, FAR, QER
+    if let Some(config_path) = &config {
+        let loaded = load_sessions_from_file(&list_maps, config_path)?;
+        println!("Caricate {} regole utente da {:?}", loaded, config_path);
+    } else {
+        println!("Avvio senza file --config: mappe vuote, in attesa di comandi su {}", cp_addr);
+    }
 
     let socket = UdpSocket::bind(cp_addr).await?;
     let list_map_cp = list_maps.clone();
@@ -319,8 +395,18 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to attach the XDP program with default mode - try changing XdpMode::default() to XdpMode::Skb")?;
 
     // lo shaper va messo sull'interfaccia di USCITA del tunnel
-    let _ = setup_tc_shaper(&iface_dn, mbr_ul, gbr_ul, non_qos_rate, link_rate, ef_rate, strip_bytes_ul, sig_rate);
-    let _ = setup_tc_shaper(&iface_ran, mbr_dl, gbr_dl, non_qos_rate, link_rate, ef_rate, strip_bytes_dl, sig_rate);
+    let tc_rates = TcClassRates {
+            link_rate,
+            ef_rate,
+            sig_rate,
+            af4_rate,
+            af4_gbr,
+            af3_rate,
+            af3_gbr,
+            non_qos_rate,
+    };
+    setup_tc_shaper(&iface_dn, &tc_rates, strip_ul)?;
+    setup_tc_shaper(&iface_ran, &tc_rates, strip_dl)?;
 
     println!("In ascolto dei pacchetti..... Premi Ctrl +C per uscire");
 

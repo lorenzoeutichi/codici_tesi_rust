@@ -1,0 +1,48 @@
+[
+  {
+    "cmd": "add_uplink",
+    "teid": 9999,
+    "far_id": 1,
+    "far_action": "forward",
+    "outer_hdr_removed": true,
+    "network_instance": "n6",
+    "qos": {
+      "five_qi": 2,
+      "qer_id": 1,
+      "qfi": 5,
+      "gbr_mbps": 10,
+      "mbr_mbps": 20,
+      "burst_bytes": 15000,
+      "gate_status": "open"
+    }
+  },
+  {
+    "cmd": "add_uplink",
+    "teid": 8888,
+    "far_id": 2,
+    "far_action": "drop",
+    "outer_hdr_removed": true,
+    "network_instance": "n6",
+    "qos": null
+  },
+  {
+    "cmd": "add_downlink",
+    "ue_ip": "10.60.0.1",
+    "far_id": 3,
+    "far_action": "forward",
+    "peer_ip": "10.0.3.2",
+    "peer_teid": 7001,
+    "local_ip": "10.0.3.1",
+    "outer_hdr_creation": true,
+    "network_instance": "n3",
+    "qos": {
+      "five_qi": 2,
+      "qer_id": 2,
+      "qfi": 5,
+      "gbr_mbps": 10,
+      "mbr_mbps": 20,
+      "burst_bytes": 15000,
+      "gate_status": "open"
+    }
+  }
+]
